@@ -88,7 +88,7 @@ exports.getUniversities = async (req, res) => {
             query.status = status.toUpperCase();
         }
 
-        // Search Filter (name, phone, address)
+        // Search Filter (name, phone, email, mail)
         if (q && q.trim()) {
             const trimmed = q.trim();
             const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -96,7 +96,8 @@ exports.getUniversities = async (req, res) => {
             query.$or = [
                 { name: regex },
                 { phone: regex },
-                { address: regex }
+                { email: regex },
+                { mail: regex }
             ];
         }
 
@@ -137,12 +138,11 @@ exports.getUniversities = async (req, res) => {
             const norm = (u.name || '').toLowerCase().trim();
             const actualCount = countMap[norm] || 0;
             const actualPlayerCount = playerMap[norm] || 0;
-            const mailVal = u.mail || u.email || (u.address && u.address.includes('@') ? u.address : '') || u.address || '';
+            const emailVal = u.email || u.mail || (u.address && u.address.includes('@') ? u.address : '') || '';
             return {
                 ...u,
-                mail: mailVal,
-                email: mailVal,
-                address: mailVal,
+                email: emailVal,
+                mail: emailVal,
                 registeredPlayerCount: actualPlayerCount,
                 registeredTeamCount: actualCount
             };
@@ -429,12 +429,11 @@ exports.createUniversity = async (req, res) => {
             });
         }
 
-        const mailVal = (mail || email || address || '').trim();
+        const emailVal = (email || mail || address || '').trim();
         const university = new University({
             name: name.trim(),
-            mail: mailVal,
-            email: mailVal,
-            address: mailVal,
+            email: emailVal,
+            mail: emailVal,
             phone: (phone || '').trim(),
             status: status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
             createdSource: 'MANUAL',
@@ -485,11 +484,10 @@ exports.updateUniversity = async (req, res) => {
             university.normalizedName = normName;
         }
 
-        if (mail !== undefined || email !== undefined || address !== undefined) {
-            const mVal = (mail !== undefined ? mail : (email !== undefined ? email : address)).trim();
-            university.mail = mVal;
-            university.email = mVal;
-            university.address = mVal;
+        if (email !== undefined || mail !== undefined || address !== undefined) {
+            const eVal = (email !== undefined ? email : (mail !== undefined ? mail : address || '')).trim();
+            university.email = eVal;
+            university.mail = eVal;
         }
         if (phone !== undefined) university.phone = phone.trim();
         if (status !== undefined) university.status = status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
@@ -697,13 +695,12 @@ exports.bulkImport = async (req, res) => {
             batchNamesSeen.add(normName);
             existingNamesSet.add(normName);
 
-            // Push into mail, email, and address for 100% backward and live server compatibility
+            // Push into email and mail (address removed completely from DB)
             batchAdded.push({
                 name,
                 normalizedName: normName,
-                mail,
                 email: mail,
-                address: mail,
+                mail,
                 phone,
                 status: statusRaw === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
                 createdSource: 'BULK_IMPORT',
@@ -744,19 +741,19 @@ exports.getSampleTemplate = (req, res) => {
             {
                 'University Name': 'Aditya University',
                 'University Contact': '9876543210',
-                'University Mail': 'sports@adityauniversity.in',
+                'University Email': 'sports@adityauniversity.in',
                 'Status': 'ACTIVE'
             },
             {
                 'University Name': 'Andhra University',
                 'University Contact': '9848012345',
-                'University Mail': 'sports@andhrauniversity.edu.in',
+                'University Email': 'sports@andhrauniversity.edu.in',
                 'Status': 'ACTIVE'
             },
             {
                 'University Name': 'Osmania University',
                 'University Contact': '9849012345',
-                'University Mail': 'sports@osmania.ac.in',
+                'University Email': 'sports@osmania.ac.in',
                 'Status': 'ACTIVE'
             }
         ];
@@ -810,7 +807,7 @@ exports.exportUniversities = async (req, res) => {
                 'S.No': idx + 1,
                 'University Name': u.name,
                 'University Contact': u.phone || '',
-                'University Mail': u.mail || u.email || '',
+                'University Email': u.email || u.mail || '',
                 'Registered Players': players,
                 'Status': u.status,
                 'Created Date': u.createdAt ? new Date(u.createdAt).toLocaleDateString('en-IN') : ''
