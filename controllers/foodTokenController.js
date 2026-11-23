@@ -1,7 +1,7 @@
 const mongoose = require('mongoose');
 const { FoodToken, generateSecureCode } = require('../models/FoodToken');
 const Registration = require('../models/Registration');
-const { MEAL_TYPES, EVENT_NAME, getTodayString } = require('../config/mealConfig');
+const { MEAL_TYPES, EVENT_NAME, getTodayString, isMealTokenExpired } = require('../config/mealConfig');
 
 // Helper to safely get Socket.io instance
 const emitSocketUpdate = () => {
@@ -1130,6 +1130,20 @@ exports.verifyToken = async (req, res) => {
             });
         }
 
+        // Check if token has expired based on mealDate and mealType cutoff
+        if (isMealTokenExpired(token.mealDate, token.mealType)) {
+            return res.status(200).json({
+                success: false,
+                isExpired: true,
+                token,
+                status: 'EXPIRED',
+                message: `INVALID: Coupon has EXPIRED! Cutoff time passed for ${token.mealType} on ${token.mealDate}.`,
+                isValidForRedemption: false,
+                isRedeemed: token.status === 'REDEEMED',
+                isCancelled: token.status === 'CANCELLED'
+            });
+        }
+
         return res.status(200).json({
             success: true,
             token,
@@ -1182,6 +1196,16 @@ exports.redeemToken = async (req, res) => {
                 message: `ALREADY REDEEMED: This token was already used on ${new Date(token.redeemedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} by ${token.redeemedBy || 'Staff'}.`,
                 token,
                 alreadyRedeemed: true
+            });
+        }
+
+        // Check if token has expired based on mealDate and mealType cutoff
+        if (isMealTokenExpired(token.mealDate, token.mealType)) {
+            return res.status(410).json({
+                success: false,
+                isExpired: true,
+                message: `INVALID: Coupon has EXPIRED! Meal cutoff time has passed for ${token.mealType} on ${token.mealDate}. This token is no longer valid.`,
+                token
             });
         }
 

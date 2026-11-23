@@ -33,6 +33,26 @@ const searchLimiter = rateLimit({
 const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
+ * Date helper functions for validation
+ */
+const getTodayDateString = () => {
+    const today = new Date();
+    const year = today.getFullYear();
+    const month = String(today.getMonth() + 1).padStart(2, '0');
+    const day = String(today.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+};
+
+const getMaxDobDateString = () => {
+    const d = new Date();
+    d.setFullYear(d.getFullYear() - 15);
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+};
+
+/**
  * GET /api/registration/search-universities
  * Public debounced search for existing universities with sanitized records
  */
@@ -160,6 +180,8 @@ router.post('/', registrationLimiter, async (req, res) => {
 
         const mobileRegex = /^[6-9]\d{9}$/;
         const numberRegex = /[0-9]/;
+        const todayStr = getTodayDateString();
+        const maxDobStr = getMaxDobDateString();
 
         if (!teamDetails?.universityName || numberRegex.test(teamDetails.universityName)) {
             return res.status(400).json({ error: 'University name cannot contain numbers' });
@@ -270,6 +292,12 @@ router.post('/', registrationLimiter, async (req, res) => {
                 if (!p.dob) {
                     return res.status(400).json({ error: `New Player ${i + 1}: DOB is required` });
                 }
+                if (p.dob > todayStr) {
+                    return res.status(400).json({ error: `New Player ${i + 1}: Date of birth cannot be in the future` });
+                }
+                if (p.dob > maxDobStr) {
+                    return res.status(400).json({ error: `New Player ${i + 1}: Player must be at least 15 years old (DOB must be on or before ${maxDobStr})` });
+                }
                 if (!p.transportMode) {
                     return res.status(400).json({ error: `New Player ${i + 1}: Transport mode is required` });
                 }
@@ -278,6 +306,17 @@ router.post('/', registrationLimiter, async (req, res) => {
                 }
                 if (!p.arrivalDate || !p.arrivalTime) {
                     return res.status(400).json({ error: `New Player ${i + 1}: Arrival date and time are required` });
+                }
+                if (p.arrivalDate < todayStr) {
+                    return res.status(400).json({ error: `New Player ${i + 1}: Arrival date cannot be in the past` });
+                }
+                if (p.departureDate) {
+                    if (p.departureDate < todayStr) {
+                        return res.status(400).json({ error: `New Player ${i + 1}: Departure date cannot be in the past` });
+                    }
+                    if (p.arrivalDate && p.departureDate < p.arrivalDate) {
+                        return res.status(400).json({ error: `New Player ${i + 1}: Departure date cannot be before arrival date` });
+                    }
                 }
             }
 
@@ -599,6 +638,12 @@ router.post('/', registrationLimiter, async (req, res) => {
                 if (!p.dob) {
                     return res.status(400).json({ error: `Player ${i + 1}: DOB is required` });
                 }
+                if (p.dob > todayStr) {
+                    return res.status(400).json({ error: `Player ${i + 1}: Date of birth cannot be in the future` });
+                }
+                if (p.dob > maxDobStr) {
+                    return res.status(400).json({ error: `Player ${i + 1}: Player must be at least 15 years old (DOB must be on or before ${maxDobStr})` });
+                }
                 if (!p.transportMode) {
                     return res.status(400).json({ error: `Player ${i + 1}: Transport mode is required` });
                 }
@@ -607,6 +652,17 @@ router.post('/', registrationLimiter, async (req, res) => {
                 }
                 if (!p.arrivalDate || !p.arrivalTime) {
                     return res.status(400).json({ error: `Player ${i + 1}: Arrival date and time are required` });
+                }
+                if (p.arrivalDate < todayStr) {
+                    return res.status(400).json({ error: `Player ${i + 1}: Arrival date cannot be in the past` });
+                }
+                if (p.departureDate) {
+                    if (p.departureDate < todayStr) {
+                        return res.status(400).json({ error: `Player ${i + 1}: Departure date cannot be in the past` });
+                    }
+                    if (p.arrivalDate && p.departureDate < p.arrivalDate) {
+                        return res.status(400).json({ error: `Player ${i + 1}: Departure date cannot be before arrival date` });
+                    }
                 }
             }
 
