@@ -27,6 +27,11 @@ const universitySchema = new mongoose.Schema({
         trim: true,
         default: ''
     },
+    mail: {
+        type: String,
+        trim: true,
+        default: ''
+    },
     email: {
         type: String,
         trim: true,

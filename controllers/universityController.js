@@ -137,11 +137,12 @@ exports.getUniversities = async (req, res) => {
             const norm = (u.name || '').toLowerCase().trim();
             const actualCount = countMap[norm] || 0;
             const actualPlayerCount = playerMap[norm] || 0;
-            const emailVal = u.email || (u.address && u.address.includes('@') ? u.address : '') || '';
+            const mailVal = u.mail || u.email || (u.address && u.address.includes('@') ? u.address : '') || u.address || '';
             return {
                 ...u,
-                email: emailVal,
-                address: emailVal || u.address || '',
+                mail: mailVal,
+                email: mailVal,
+                address: mailVal,
                 registeredPlayerCount: actualPlayerCount,
                 registeredTeamCount: actualCount
             };
@@ -239,9 +240,9 @@ exports.searchActiveUniversities = async (req, res) => {
             seenNames.add(norm);
             const regDoc = registeredMap.get(norm);
 
-            // Resolve Email (find field with '@')
+            // Resolve Email / Mail (find field with '@')
             let rawEmail = '';
-            for (const f of [regDoc?.universityEmail, regDoc?.address, u.email, u.address, u.phone]) {
+            for (const f of [regDoc?.universityEmail, u.mail, u.email, regDoc?.address, u.address, u.phone]) {
                 if (f && typeof f === 'string' && f.includes('@')) {
                     rawEmail = f.trim();
                     break;
@@ -250,7 +251,7 @@ exports.searchActiveUniversities = async (req, res) => {
 
             // Resolve Contact (find field with valid phone digits)
             let rawContact = '';
-            for (const f of [regDoc?.universityContact, u.phone, u.address]) {
+            for (const f of [regDoc?.universityContact, u.phone, u.mail, u.address]) {
                 if (f && typeof f === 'string' && !f.includes('@')) {
                     const match = f.match(/[6-9]\d{9}/);
                     if (match) {
@@ -272,6 +273,7 @@ exports.searchActiveUniversities = async (req, res) => {
                 universityName: u.name,
                 name: u.name,
                 phone: rawContact,
+                mail: rawEmail,
                 email: rawEmail,
                 address: rawEmail,
                 universityEmail: rawEmail,
@@ -320,6 +322,7 @@ exports.searchActiveUniversities = async (req, res) => {
                     universityName: r.universityName,
                     name: r.universityName,
                     phone: rawContact,
+                    mail: rawEmail,
                     email: rawEmail,
                     address: rawEmail,
                     universityEmail: rawEmail,
@@ -409,7 +412,7 @@ exports.checkDuplicate = async (req, res) => {
  */
 exports.createUniversity = async (req, res) => {
     try {
-        const { name, address, phone, email, status } = req.body;
+        const { name, address, phone, email, mail, status } = req.body;
 
         if (!name || !name.trim()) {
             return res.status(400).json({ success: false, message: 'University name is required' });
@@ -426,11 +429,11 @@ exports.createUniversity = async (req, res) => {
             });
         }
 
-        const emailVal = (email || address || '').trim();
+        const mailVal = (mail || email || address || '').trim();
         const university = new University({
             name: name.trim(),
-            address: emailVal,
-            email: emailVal,
+            mail: mailVal,
+            email: mailVal,
             phone: (phone || '').trim(),
             status: status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
             createdSource: 'MANUAL',
@@ -458,7 +461,7 @@ exports.createUniversity = async (req, res) => {
 exports.updateUniversity = async (req, res) => {
     try {
         const { id } = req.params;
-        const { name, address, phone, email, status } = req.body;
+        const { name, address, phone, email, mail, status } = req.body;
 
         const university = await University.findById(id);
         if (!university) {
@@ -481,12 +484,10 @@ exports.updateUniversity = async (req, res) => {
             university.normalizedName = normName;
         }
 
-        if (email !== undefined) {
-            university.email = email.trim();
-            university.address = email.trim();
-        } else if (address !== undefined) {
-            university.address = address.trim();
-            university.email = address.trim();
+        if (mail !== undefined || email !== undefined || address !== undefined) {
+            const mVal = (mail !== undefined ? mail : (email !== undefined ? email : address)).trim();
+            university.mail = mVal;
+            university.email = mVal;
         }
         if (phone !== undefined) university.phone = phone.trim();
         if (status !== undefined) university.status = status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
@@ -614,7 +615,7 @@ exports.bulkImport = async (req, res) => {
             // Flexible column mapping (supports various casing)
             const name = (row['University Name'] || row['Name'] || row['universityName'] || row['name'] || '').toString().trim();
             let rawContact = (row['University Contact'] || row['universityContact'] || row['Phone'] || row['Mobile'] || row['phone'] || row['mobileNo'] || '').toString().trim();
-            let rawEmail = (row['University Email'] || row['universityEmail'] || row['Email'] || row['email'] || row['Address'] || row['address'] || '').toString().trim();
+            let rawEmail = (row['University Mail'] || row['University Email'] || row['Mail'] || row['mail'] || row['Mail ID'] || row['mailId'] || row['MailId'] || row['Email'] || row['email'] || row['Email ID'] || row['emailId'] || row['Address'] || row['address'] || '').toString().trim();
 
             // Detect if contact had email and email had contact
             if (rawContact.includes('@') && !rawEmail.includes('@')) {
@@ -623,10 +624,35 @@ exports.bulkImport = async (req, res) => {
                 rawEmail = temp;
             }
 
+            // Fallback: scan all cells in row if rawEmail is still empty
+            if (!rawEmail) {
+                for (const val of Object.values(row)) {
+                    const str = String(val || '').trim();
+                    if (str.includes('@') && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(str)) {
+                        rawEmail = str;
+                        break;
+                    }
+                }
+            }
+
+            // Fallback: scan all cells in row if rawContact is still empty
+            if (!rawContact) {
+                for (const val of Object.values(row)) {
+                    const str = String(val || '').trim();
+                    if (!str.includes('@')) {
+                        const m = str.match(/[6-9]\d{9}/);
+                        if (m) {
+                            rawContact = m[0];
+                            break;
+                        }
+                    }
+                }
+            }
+
             let phone = rawContact;
             const match = rawContact.match(/[6-9]\d{9}/);
             if (match) phone = match[0];
-            const email = rawEmail;
+            const mail = rawEmail;
             const statusRaw = (row['Status'] || row['status'] || 'ACTIVE').toString().trim().toUpperCase();
 
             if (!name) {
@@ -651,13 +677,13 @@ exports.bulkImport = async (req, res) => {
             batchNamesSeen.add(normName);
             existingNamesSet.add(normName);
 
-            // ONLY push the required fields — no empty / unused fields!
+            // ONLY push the required fields — save directly into 'mail'!
             batchAdded.push({
                 name,
                 normalizedName: normName,
-                address: email,
-                email: email,
-                phone: phone,
+                mail,
+                email: mail,
+                phone,
                 status: statusRaw === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
                 createdSource: 'BULK_IMPORT',
                 createdBy: req.user?.username || req.user?.name || 'Bulk Import'
@@ -697,19 +723,19 @@ exports.getSampleTemplate = (req, res) => {
             {
                 'University Name': 'Aditya University',
                 'University Contact': '9876543210',
-                'University Email': 'sports@aditya.ac.in',
+                'University Mail': 'sports@adityauniversity.in',
                 'Status': 'ACTIVE'
             },
             {
                 'University Name': 'Andhra University',
                 'University Contact': '9848012345',
-                'University Email': 'sports@andhrauniversity.edu.in',
+                'University Mail': 'sports@andhrauniversity.edu.in',
                 'Status': 'ACTIVE'
             },
             {
                 'University Name': 'Osmania University',
                 'University Contact': '9849012345',
-                'University Email': 'sports@osmania.ac.in',
+                'University Mail': 'sports@osmania.ac.in',
                 'Status': 'ACTIVE'
             }
         ];
@@ -763,8 +789,7 @@ exports.exportUniversities = async (req, res) => {
                 'S.No': idx + 1,
                 'University Name': u.name,
                 'University Contact': u.phone || '',
-                'University Email': u.email || (u.address?.includes('@') ? u.address : '') || '',
-                'Address': u.address || '',
+                'University Mail': u.mail || u.email || '',
                 'Registered Players': players,
                 'Status': u.status,
                 'Created Date': u.createdAt ? new Date(u.createdAt).toLocaleDateString('en-IN') : ''
