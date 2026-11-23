@@ -434,6 +434,7 @@ exports.createUniversity = async (req, res) => {
             name: name.trim(),
             mail: mailVal,
             email: mailVal,
+            address: mailVal,
             phone: (phone || '').trim(),
             status: status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
             createdSource: 'MANUAL',
@@ -488,6 +489,7 @@ exports.updateUniversity = async (req, res) => {
             const mVal = (mail !== undefined ? mail : (email !== undefined ? email : address)).trim();
             university.mail = mVal;
             university.email = mVal;
+            university.address = mVal;
         }
         if (phone !== undefined) university.phone = phone.trim();
         if (status !== undefined) university.status = status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
@@ -612,10 +614,28 @@ exports.bulkImport = async (req, res) => {
             const row = rows[i];
             const rowNum = i + 2; // considering 1-based header row
 
-            // Flexible column mapping (supports various casing)
-            const name = (row['University Name'] || row['Name'] || row['universityName'] || row['name'] || '').toString().trim();
-            let rawContact = (row['University Contact'] || row['universityContact'] || row['Phone'] || row['Mobile'] || row['phone'] || row['mobileNo'] || '').toString().trim();
-            let rawEmail = (row['University Mail'] || row['University Email'] || row['Mail'] || row['mail'] || row['Mail ID'] || row['mailId'] || row['MailId'] || row['Email'] || row['email'] || row['Email ID'] || row['emailId'] || row['Address'] || row['address'] || '').toString().trim();
+            // Build normalized key map for case-insensitive & whitespace-resilient matching
+            const normRow = {};
+            for (const [k, v] of Object.entries(row)) {
+                const cleanKey = String(k || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+                normRow[cleanKey] = v;
+            }
+
+            // Flexible column mapping (supports various casing and common header names)
+            const name = (
+                row['University Name'] || row['Name'] || row['universityName'] || row['name'] ||
+                normRow['universityname'] || normRow['name'] || ''
+            ).toString().trim();
+
+            let rawContact = (
+                row['University Contact'] || row['universityContact'] || row['Phone'] || row['Mobile'] || row['phone'] || row['mobileNo'] ||
+                normRow['universitycontact'] || normRow['contact'] || normRow['phone'] || normRow['mobile'] || normRow['mobileno'] || ''
+            ).toString().trim();
+
+            let rawEmail = (
+                row['University Mail'] || row['University Email'] || row['Mail'] || row['mail'] || row['Mail ID'] || row['mailId'] || row['MailId'] || row['Email'] || row['email'] || row['Email ID'] || row['emailId'] || row['Address'] || row['address'] ||
+                normRow['universitymail'] || normRow['mail'] || normRow['mailid'] || normRow['universityemail'] || normRow['email'] || normRow['emailid'] || normRow['address'] || normRow['mailaddress'] || normRow['emailaddress'] || ''
+            ).toString().trim();
 
             // Detect if contact had email and email had contact
             if (rawContact.includes('@') && !rawEmail.includes('@')) {
@@ -624,11 +644,11 @@ exports.bulkImport = async (req, res) => {
                 rawEmail = temp;
             }
 
-            // Fallback: scan all cells in row if rawEmail is still empty
-            if (!rawEmail) {
+            // Fallback: scan all cells in row if rawEmail is still empty or does NOT contain '@'
+            if (!rawEmail || !rawEmail.includes('@')) {
                 for (const val of Object.values(row)) {
                     const str = String(val || '').trim();
-                    if (str.includes('@') && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(str)) {
+                    if (str.includes('@')) {
                         rawEmail = str;
                         break;
                     }
@@ -653,7 +673,7 @@ exports.bulkImport = async (req, res) => {
             const match = rawContact.match(/[6-9]\d{9}/);
             if (match) phone = match[0];
             const mail = rawEmail;
-            const statusRaw = (row['Status'] || row['status'] || 'ACTIVE').toString().trim().toUpperCase();
+            const statusRaw = (row['Status'] || row['status'] || normRow['status'] || 'ACTIVE').toString().trim().toUpperCase();
 
             if (!name) {
                 errors.push({ row: rowNum, reason: 'University name is missing.' });
@@ -677,12 +697,13 @@ exports.bulkImport = async (req, res) => {
             batchNamesSeen.add(normName);
             existingNamesSet.add(normName);
 
-            // ONLY push the required fields — save directly into 'mail'!
+            // Push into mail, email, and address for 100% backward and live server compatibility
             batchAdded.push({
                 name,
                 normalizedName: normName,
                 mail,
                 email: mail,
+                address: mail,
                 phone,
                 status: statusRaw === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
                 createdSource: 'BULK_IMPORT',
