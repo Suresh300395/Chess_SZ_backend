@@ -7,6 +7,7 @@ const Registration = require('../models/Registration');
 const CautionDeposit = require('../models/CautionDeposit');
 const User = require('../models/User');
 const HostelBlock = require('../models/HostelBlock');
+const University = require('../models/University');
 const { verifyToken, requireAdmin } = require('../Modules/authMiddleware');
 const cryptoUtils = require('../utils/cryptoUtils');
 const smsController = require('../controllers/smsController');
@@ -176,7 +177,7 @@ router.get('/university/:id', async (req, res) => {
  */
 router.post('/', registrationLimiter, async (req, res) => {
     try {
-        const { universityId, teamDetails, players = [], coaches = [] } = req.body;
+        const { universityId, masterUniversityId, teamDetails, players = [], coaches = [] } = req.body;
 
         const mobileRegex = /^[6-9]\d{9}$/;
         const numberRegex = /[0-9]/;
@@ -190,7 +191,7 @@ router.post('/', registrationLimiter, async (req, res) => {
         const trimmedUniName = teamDetails.universityName.trim();
         const escapedUniName = escapeRegex(trimmedUniName);
 
-        // Check if an existing university was selected by ID or matches by exact name
+        // Check if an existing university was selected by ID or matches by exact name in Registration
         let existingUniversity = null;
 
         if (universityId) {
@@ -198,11 +199,10 @@ router.post('/', registrationLimiter, async (req, res) => {
                 return res.status(400).json({ error: 'Invalid university ID provided' });
             }
             existingUniversity = await Registration.findById(universityId);
-            if (!existingUniversity) {
-                return res.status(404).json({ error: 'Selected university was not found' });
-            }
-        } else {
-            // Case-insensitive exact name match to detect existing university
+        }
+
+        if (!existingUniversity) {
+            // Case-insensitive exact name match to detect existing university in Registration
             existingUniversity = await Registration.findOne({
                 universityName: new RegExp(`^${escapedUniName}$`, 'i')
             });
@@ -585,6 +585,40 @@ router.post('/', registrationLimiter, async (req, res) => {
         // =========================================================================
         // CASE C: NEW UNIVERSITY REGISTRATION
         // =========================================================================
+        // Strict Validation: The university MUST exist in the University Master database
+        const normUni = University.normalize(trimmedUniName);
+        let masterUniversity = null;
+
+        if (masterUniversityId && mongoose.Types.ObjectId.isValid(masterUniversityId)) {
+            masterUniversity = await University.findOne({
+                _id: masterUniversityId,
+                status: 'ACTIVE'
+            });
+        }
+
+        if (!masterUniversity && universityId && mongoose.Types.ObjectId.isValid(universityId)) {
+            masterUniversity = await University.findOne({
+                _id: universityId,
+                status: 'ACTIVE'
+            });
+        }
+
+        if (!masterUniversity) {
+            masterUniversity = await University.findOne({
+                status: 'ACTIVE',
+                $or: [
+                    { normalizedName: normUni },
+                    { name: new RegExp(`^${escapedUniName}$`, 'i') }
+                ]
+            });
+        }
+
+        if (!masterUniversity) {
+            return res.status(400).json({
+                error: `University '${trimmedUniName}' is not registered in the database. Only universities present in the database can register.`
+            });
+        }
+
         if (!teamDetails?.universityContact || !mobileRegex.test(teamDetails.universityContact)) {
             return res.status(400).json({ error: 'University contact must be exactly 10 digits starting with 6, 7, 8, or 9' });
         }
@@ -774,7 +808,7 @@ router.post('/', registrationLimiter, async (req, res) => {
         }
 
         const newRegistration = new Registration({
-            universityName: teamDetails.universityName.trim(),
+            universityName: (masterUniversity?.name || teamDetails.universityName).trim(),
             universityContact: teamDetails.universityContact.trim(),
             universityEmail: uniEmailVal,
             address: teamDetails.address ? teamDetails.address.trim() : uniEmailVal,
@@ -902,19 +936,24 @@ router.post('/', registrationLimiter, async (req, res) => {
             throw creationErr;
         }
 
-        // Update University Master registeredTeamCount if matching university exists
+        // Update University Master registeredTeamCount
         try {
-            const University = require('../models/University');
-            const norm = University.normalize(teamDetails.universityName);
-            await University.findOneAndUpdate(
-                {
-                    $or: [
-                        { normalizedName: norm },
-                        { normalizedAliases: norm }
-                    ]
-                },
-                { $inc: { registeredTeamCount: 1 } }
-            );
+            if (masterUniversity?._id) {
+                await University.findByIdAndUpdate(masterUniversity._id, {
+                    $inc: { registeredTeamCount: 1 }
+                });
+            } else {
+                const norm = University.normalize(teamDetails.universityName);
+                await University.findOneAndUpdate(
+                    {
+                        $or: [
+                            { normalizedName: norm },
+                            { normalizedAliases: norm }
+                        ]
+                    },
+                    { $inc: { registeredTeamCount: 1 } }
+                );
+            }
         } catch (uErr) {
             console.error('Note: University Master team count sync:', uErr.message);
         }
