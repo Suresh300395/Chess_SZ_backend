@@ -415,6 +415,7 @@ exports.bulkImportMappings = async (req, res) => {
                     university: rawUniversity,
                     name: playerName,
                     aiuId,
+                    dob: dob || (rawDob ? String(rawDob) : ''),
                     reason: 'University not found in existing database'
                 });
                 continue;
