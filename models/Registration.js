@@ -1,18 +1,32 @@
 const mongoose = require('mongoose');
 
 const playerSchema = new mongoose.Schema({
-    playerName: { type: String, required: true },
+    playerName: { type: String, default: '' },
     fideId: { type: String, default: '' },
-    mobileNo: { type: String, required: true },
-    gender: { type: String, required: true },
-    dob: { type: String, required: true },
-    transportMode: { type: String, required: true },
-    transportNumber: { type: String },
-    arrivalDate: { type: String, required: true },
-    arrivalTime: { type: String, required: true },
+    aiuId: { type: String, default: '' },
+    mobileNo: { type: String, default: '' },
+    gender: { type: String, default: '' },
+    dob: { type: String, default: '' },
+    foodWilling: { type: String, default: '' },
+    mealPlan: [{
+        date: { type: String, default: '' },
+        breakfast: { type: Boolean, default: true },
+        lunch: { type: Boolean, default: true },
+        dinner: { type: Boolean, default: true },
+        amount: { type: Number, default: 0 }
+    }],
+    mealTotalAmount: { type: Number, default: 0 },
+    mealPaymentMode: { type: String, default: '' },
+    mealPaymentStatus: { type: String, default: '' },
+    mealPaidAt: { type: Date, default: null },
+    mealCollectedBy: { type: String, default: '' },
+    transportMode: { type: String, default: '' },
+    transportNumber: { type: String, default: '' },
+    arrivalDate: { type: String, default: '' },
+    arrivalTime: { type: String, default: '' },
     departureDate: { type: String, default: '' },
     departureTime: { type: String, default: '' },
-    accommodation: { type: String, required: true },
+    accommodation: { type: String, default: 'Yes' },
     roomAllocation: {
         building: { type: String },
         floor: { type: String },
@@ -49,13 +63,13 @@ const cautionDepositSchema = new mongoose.Schema({
 }, { _id: false });
 
 const coachSchema = new mongoose.Schema({
-    role: { type: String, required: true },
-    name: { type: String, required: true },
-    mobileNo: { type: String, required: true },
-    mailId: { type: String, required: true },
-    gender: { type: String, required: true },
-    foodType: { type: String, required: true },
-    accommodation: { type: String, required: true },
+    role: { type: String, default: 'Coach' },
+    name: { type: String, default: '' },
+    mobileNo: { type: String, default: '' },
+    mailId: { type: String, default: '' },
+    gender: { type: String, default: '' },
+    foodType: { type: String, default: 'Veg' },
+    accommodation: { type: String, default: 'Yes' },
     roomAllocation: {
         building: { type: String },
         floor: { type: String },
@@ -75,7 +89,7 @@ const coachSchema = new mongoose.Schema({
 
 const registrationSchema = new mongoose.Schema({
     universityName: { type: String, required: true },
-    universityContact: { type: String, required: true },
+    universityContact: { type: String, default: '' },
     universityEmail: { type: String, default: '' },
     address: { type: String, default: '' },
     players: [playerSchema],

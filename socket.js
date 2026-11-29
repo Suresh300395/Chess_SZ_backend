@@ -56,7 +56,8 @@ module.exports = {
                 'routeMapUpdated',
                 'accommodation_guidelines_updated',
                 'dataUpdated',
-                'foodTokenUpdated'
+                'foodTokenUpdated',
+                'playerMappingUpdated'
             ];
 
             serverBroadcastEvents.forEach((event) => {

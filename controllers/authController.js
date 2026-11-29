@@ -276,6 +276,7 @@ exports.getDashboard = async (req, res) => {
                 cautionDepositData = {
                     amount: Number(coachDeposit.amount) || 0,
                     paid: true,
+                    isPayer: true,
                     refundStatus: coachDeposit.refundStatus || 'Refund Pending',
                     paidBy: coachDeposit.paidBy?.name || participant?.name || user.name || 'Coach',
                     paidByRole: coachDeposit.paidBy?.role || participant?.role || 'Coach',
@@ -291,9 +292,24 @@ exports.getDashboard = async (req, res) => {
         } else {
             // Player / Student
             if (reg && reg.cautionDeposit && reg.cautionDeposit.paid) {
+                const payerName = String(reg.cautionDeposit.paidBy?.name || reg.cautionDeposit.paidByName || '').trim().toLowerCase();
+                const payerPhone = String(reg.cautionDeposit.paidBy?.phone || '').trim();
+                const payerPersonId = String(reg.cautionDeposit.paidBy?.personId || '').trim();
+
+                const currentName = String(participant?.playerName || participant?.name || user.name || '').trim().toLowerCase();
+                const currentPhone = String(participant?.mobileNo || user.mobile || user.username || '').trim();
+                const currentPersonId = String(participant?._id || '').trim();
+
+                const isPayer = Boolean(
+                    (payerPersonId && (payerPersonId === currentPersonId || payerPersonId === String(user._id))) ||
+                    (payerPhone && currentPhone && (payerPhone === currentPhone || (payerPhone.length >= 10 && currentPhone.length >= 10 && payerPhone.slice(-10) === currentPhone.slice(-10)))) ||
+                    (payerName && currentName && payerName === currentName)
+                );
+
                 cautionDepositData = {
                     amount: Number(reg.cautionDeposit.amount) || 0,
                     paid: true,
+                    isPayer: isPayer,
                     refundStatus: reg.cautionDeposit.refundStatus || 'Refund Pending',
                     paidBy: reg.cautionDeposit.paidBy?.name || reg.cautionDeposit.paidByName || 'Representative',
                     paidByRole: reg.cautionDeposit.paidBy?.role || 'Player',
@@ -308,6 +324,42 @@ exports.getDashboard = async (req, res) => {
             }
         }
 
+        const Payment = require('../models/Payment');
+        let onlinePaymentDoc = null;
+        if (participant?.mealOrderId) {
+            onlinePaymentDoc = await Payment.findOne({ orderId: participant.mealOrderId }).lean();
+        } else if (reg?.universityName) {
+            onlinePaymentDoc = await Payment.findOne({
+                universityName: reg.universityName,
+                status: 'PAID',
+                'playersSummary.playerName': participant?.playerName || participant?.name
+            }).sort({ createdAt: -1 }).lean();
+        }
+
+        const isMealPaid = String(participant?.mealPaymentStatus || '').toLowerCase() === 'paid' || Boolean(onlinePaymentDoc);
+        const mealMode = onlinePaymentDoc ? 'Online' : (participant?.mealPaymentMode || (isMealPaid ? 'Offline' : ''));
+        const mealAmount = Number(participant?.mealTotalAmount || onlinePaymentDoc?.actualAmount || 0);
+        const orderIdVal = participant?.mealOrderId || onlinePaymentDoc?.orderId || '';
+        const paymentIdVal = participant?.mealPaymentId || onlinePaymentDoc?.paymentId || '';
+        const receiptNoVal = participant?.mealReceiptNo || (paymentIdVal ? `FT-${paymentIdVal.replace(/^pay_/, '').slice(-8).toUpperCase()}` : (orderIdVal ? `FT-${orderIdVal.replace(/^order_/, '').slice(-8).toUpperCase()}` : (participant?._id ? `FT-${participant._id.toString().slice(-6).toUpperCase()}` : 'FT-MANUAL')));
+
+        const mealPaymentData = {
+            foodWilling: participant?.foodWilling || 'No',
+            paid: isMealPaid,
+            status: isMealPaid ? 'Paid' : (participant?.foodWilling === 'Yes' ? 'Pending' : 'Not Opted'),
+            mode: mealMode,
+            amount: mealAmount,
+            paidAt: participant?.mealPaidAt || onlinePaymentDoc?.paidAt || null,
+            collectedBy: participant?.mealCollectedBy || (onlinePaymentDoc ? 'Razorpay Gateway' : 'Desk Coordinator'),
+            orderId: orderIdVal,
+            paymentId: paymentIdVal,
+            receiptNo: receiptNoVal,
+            universityName: reg?.universityName || participant?.university || '',
+            playerName: participant?.playerName || participant?.name || user.name || 'Participant',
+            mobileNo: participant?.mobileNo || user.mobile || '',
+            optedMealsCount: (participant?.mealPlan || []).reduce((acc, d) => acc + (d.breakfast ? 1 : 0) + (d.lunch ? 1 : 0) + (d.dinner ? 1 : 0), 0) || userFoodTokens.length
+        };
+
         res.status(200).json({
             name: user.name || user.username,
             email: user.username,
@@ -318,6 +370,7 @@ exports.getDashboard = async (req, res) => {
             accommodation: mappedAcc,
             foodTokens: foodTokensData,
             cautionDeposit: cautionDepositData,
+            mealPayment: mealPaymentData,
             details: playerDetails
         });
     } catch (error) {

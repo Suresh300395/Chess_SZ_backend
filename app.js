@@ -14,6 +14,8 @@ const foodTokenRoutes = require('./routes/foodTokens');
 const routeMapRoutes = require('./routes/routeMap');
 const liveBoardRoutes = require('./routes/liveBoard');
 const universityRoutes = require('./routes/universityMaster');
+const playerMappingRoutes = require('./routes/playerMapping');
+const paymentRoutes = require('./routes/payments');
 const helmet = require('helmet');
 
 var app = express();
@@ -100,6 +102,8 @@ app.use('/api/food-tokens', foodTokenRoutes);
 app.use('/api/route-map', routeMapRoutes);
 app.use('/api/live-board', liveBoardRoutes);
 app.use('/api/universities', universityRoutes);
+app.use('/api/player-mapping', playerMappingRoutes);
+app.use('/api/payments', paymentRoutes);
 
 // Global error handler
 app.use((err, req, res, next) => {

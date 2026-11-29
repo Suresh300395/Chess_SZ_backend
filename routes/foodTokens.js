@@ -46,6 +46,13 @@ router.post('/issue-bulk', issueLimiter, foodTokenController.issueBulk);
 // 3b. Issue all tokens for one person for a specific day
 router.post('/issue-day', issueLimiter, foodTokenController.issueDayTokens);
 
+// 3c. Confirm meal payment for a player (Offline or Online)
+router.post('/confirm-payment', foodTokenController.confirmPayment);
+router.post('/confirm-offline-payment', foodTokenController.confirmOfflinePayment);
+
+// 3d. Generate & print all opted meal tokens for a player (and optionally mark offline payment paid)
+router.post('/generate-player-tokens', issueLimiter, foodTokenController.generatePlayerOptedTokens);
+
 // 4. Verify a token by code
 router.post('/verify', foodTokenController.verifyToken);
 router.get('/verify/:code', foodTokenController.verifyToken);

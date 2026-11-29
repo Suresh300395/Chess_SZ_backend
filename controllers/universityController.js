@@ -1,12 +1,16 @@
 const University = require('../models/University');
 const Registration = require('../models/Registration');
+const PlayerMapping = require('../models/PlayerMapping');
 const xlsx = require('xlsx');
 
 // Safe Socket emission
-const emitUniversityUpdate = () => {
+const emitUniversityUpdate = (alsoMapping = false) => {
     try {
         const io = require('../socket').getIO();
         io.emit('universityUpdated');
+        if (alsoMapping) {
+            io.emit('playerMappingUpdated');
+        }
     } catch (err) {
         // Socket might not be initialized in test environments
     }
@@ -114,37 +118,74 @@ exports.getUniversities = async (req, res) => {
             University.countDocuments(query)
         ]);
 
-        // Sync registered team count & player count from Registration collection dynamically
-        const regCounts = await Registration.aggregate([
-            {
-                $group: {
-                    _id: { $toLower: '$universityName' },
-                    teamCount: { $sum: 1 },
-                    playerCount: { $sum: { $size: { $ifNull: ['$players', []] } } }
+        // Sync registered team count, registered player count, and mapped player count dynamically
+        const [registrationsList, mappedAgg] = await Promise.all([
+            Registration.find({}, { universityName: 1, players: 1 }).lean(),
+            PlayerMapping.aggregate([
+                {
+                    $group: {
+                        _id: {
+                            universityId: '$universityId',
+                            normName: '$normalizedUniversityName'
+                        },
+                        total: { $sum: 1 },
+                        unsynced: {
+                            $sum: {
+                                $cond: [{ $eq: ['$syncedRegistrationPlayerId', null] }, 1, 0]
+                            }
+                        }
+                    }
                 }
-            }
+            ])
         ]);
+
         const countMap = {};
-        const playerMap = {};
-        regCounts.forEach(r => {
-            if (r._id) {
-                const key = r._id.trim();
-                countMap[key] = r.teamCount || 0;
-                playerMap[key] = r.playerCount || 0;
+        const regPlayerMap = {};
+        registrationsList.forEach(r => {
+            const normKey = University.normalize(r.universityName || '');
+            if (normKey) {
+                countMap[normKey] = (countMap[normKey] || 0) + 1;
+                regPlayerMap[normKey] = (regPlayerMap[normKey] || 0) + (r.players?.length || 0);
+            }
+        });
+
+        const mappedById = {};
+        const mappedByNorm = {};
+        mappedAgg.forEach(m => {
+            const uid = m._id?.universityId ? String(m._id.universityId) : '';
+            const norm = m._id?.normName || '';
+            const totalMapped = m.total || 0;
+            const unsyncedMapped = m.unsynced || 0;
+
+            if (uid) {
+                mappedById[uid] = {
+                    total: (mappedById[uid]?.total || 0) + totalMapped,
+                    unsynced: (mappedById[uid]?.unsynced || 0) + unsyncedMapped
+                };
+            }
+            if (norm) {
+                mappedByNorm[norm] = {
+                    total: (mappedByNorm[norm]?.total || 0) + totalMapped,
+                    unsynced: (mappedByNorm[norm]?.unsynced || 0) + unsyncedMapped
+                };
             }
         });
 
         const enriched = universities.map(u => {
-            const norm = (u.name || '').toLowerCase().trim();
-            const actualCount = countMap[norm] || 0;
-            const actualPlayerCount = playerMap[norm] || 0;
+            const norm = u.normalizedName || University.normalize(u.name || '');
+            const actualTeamCount = countMap[norm] || 0;
+            const regPlayers = regPlayerMap[norm] || 0;
+            const mappedInfo = mappedById[String(u._id)] || mappedByNorm[norm] || { total: 0, unsynced: 0 };
+            const totalUniquePlayers = regPlayers + mappedInfo.unsynced;
             const emailVal = u.email || u.mail || (u.address && u.address.includes('@') ? u.address : '') || '';
             return {
                 ...u,
                 email: emailVal,
                 mail: emailVal,
-                registeredPlayerCount: actualPlayerCount,
-                registeredTeamCount: actualCount
+                registeredPlayerCount: totalUniquePlayers,
+                mappedPlayerCount: mappedInfo.total,
+                actualRegisteredPlayerCount: regPlayers,
+                registeredTeamCount: actualTeamCount
             };
         });
 
@@ -168,17 +209,18 @@ exports.getUniversities = async (req, res) => {
  */
 exports.getStats = async (req, res) => {
     try {
-        const [total, active, inactive, regUnivs, playersAgg] = await Promise.all([
+        const [total, active, inactive, regUnivs, playersAgg, unsyncedMappedCount] = await Promise.all([
             University.countDocuments(),
             University.countDocuments({ status: 'ACTIVE' }),
             University.countDocuments({ status: 'INACTIVE' }),
             Registration.distinct('universityName'),
             Registration.aggregate([
                 { $group: { _id: null, totalPlayers: { $sum: { $size: { $ifNull: ['$players', []] } } } } }
-            ])
+            ]),
+            PlayerMapping.countDocuments({ syncedRegistrationPlayerId: null })
         ]);
 
-        const registeredPlayersCount = playersAgg[0]?.totalPlayers || 0;
+        const registeredPlayersCount = (playersAgg[0]?.totalPlayers || 0) + (unsyncedMappedCount || 0);
 
         res.status(200).json({
             success: true,
@@ -227,8 +269,71 @@ exports.searchActiveUniversities = async (req, res) => {
 
         const registeredMap = new Map();
         registeredTeams.forEach(r => {
-            registeredMap.set((r.universityName || '').toLowerCase().trim(), r);
+            registeredMap.set(University.normalize(r.universityName || ''), r);
         });
+
+        // Preload PlayerMapping rows for any matched Master or Registered universities
+        const masterIds = universities.map(u => u._id);
+        const allNormNames = Array.from(new Set([
+            ...universities.map(u => u.normalizedName || University.normalize(u.name || '')),
+            ...registeredTeams.map(r => University.normalize(r.universityName || ''))
+        ].filter(Boolean)));
+
+        const mappingDocs = (masterIds.length > 0 || allNormNames.length > 0)
+            ? await PlayerMapping.find({
+                $or: [
+                    ...(masterIds.length > 0 ? [{ universityId: { $in: masterIds } }] : []),
+                    ...(allNormNames.length > 0 ? [{ normalizedUniversityName: { $in: allNormNames } }] : [])
+                ]
+            }).sort({ createdAt: 1 }).lean()
+            : [];
+
+        const mappedById = new Map();
+        const mappedByNorm = new Map();
+        for (const mp of mappingDocs) {
+            if (mp.universityId) {
+                const uid = String(mp.universityId);
+                if (!mappedById.has(uid)) mappedById.set(uid, []);
+                mappedById.get(uid).push(mp);
+            }
+            if (mp.normalizedUniversityName) {
+                if (!mappedByNorm.has(mp.normalizedUniversityName)) mappedByNorm.set(mp.normalizedUniversityName, []);
+                mappedByNorm.get(mp.normalizedUniversityName).push(mp);
+            }
+        }
+
+        const filterPendingMappedPlayers = (rawMappedList, regDoc) => {
+            if (!Array.isArray(rawMappedList) || rawMappedList.length === 0) return [];
+            const existingPlayers = regDoc?.players || [];
+            const existingIds = new Set(existingPlayers.map(p => String(p._id)));
+            const existingAius = new Set(
+                existingPlayers.map(p => String(p.aiuId || '').toUpperCase().replace(/[^A-Z0-9]/g, '')).filter(Boolean)
+            );
+            const existingNames = new Set(
+                existingPlayers.map(p => String(p.playerName || '').toLowerCase().replace(/[^a-z0-9]/g, '')).filter(Boolean)
+            );
+
+            return rawMappedList
+                .filter(mp => {
+                    if (mp.syncedRegistrationPlayerId && existingIds.has(String(mp.syncedRegistrationPlayerId))) {
+                        return false;
+                    }
+                    if (mp.normalizedAiuId && existingAius.has(mp.normalizedAiuId)) {
+                        return false;
+                    }
+                    const mpNameNorm = String(mp.playerName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+                    if (mpNameNorm && existingNames.has(mpNameNorm)) {
+                        return false;
+                    }
+                    return true;
+                })
+                .map(mp => ({
+                    _id: mp._id,
+                    playerName: mp.playerName || '',
+                    aiuId: mp.aiuId || '',
+                    dob: mp.dob || ''
+                }));
+        };
 
         // Combine into unified results
         const results = [];
@@ -236,9 +341,11 @@ exports.searchActiveUniversities = async (req, res) => {
 
         // Add matching Master Universities
         universities.forEach(u => {
-            const norm = (u.name || '').toLowerCase().trim();
+            const norm = u.normalizedName || University.normalize(u.name || '');
             seenNames.add(norm);
             const regDoc = registeredMap.get(norm);
+            const rawMapped = mappedById.get(String(u._id)) || mappedByNorm.get(norm) || [];
+            const mappedPlayers = filterPendingMappedPlayers(rawMapped, regDoc);
 
             // Resolve Email / Mail (find field with '@')
             let rawEmail = '';
@@ -281,15 +388,18 @@ exports.searchActiveUniversities = async (req, res) => {
                 isExistingUniversity: Boolean(regDoc),
                 registrationId: regDoc ? regDoc._id : null,
                 players: regDoc ? (regDoc.players || []) : [],
-                coaches: regDoc ? (regDoc.coaches || []) : []
+                coaches: regDoc ? (regDoc.coaches || []) : [],
+                mappedPlayers
             });
         });
 
         // Add registered universities that are not yet in University Master
         registeredTeams.forEach(r => {
-            const norm = (r.universityName || '').toLowerCase().trim();
+            const norm = University.normalize(r.universityName || '');
             if (!seenNames.has(norm)) {
                 seenNames.add(norm);
+                const rawMapped = mappedByNorm.get(norm) || [];
+                const mappedPlayers = filterPendingMappedPlayers(rawMapped, r);
 
                 let rawEmail = '';
                 for (const f of [r.universityEmail, r.address, r.universityContact]) {
@@ -327,13 +437,11 @@ exports.searchActiveUniversities = async (req, res) => {
                     address: rawEmail,
                     universityEmail: rawEmail,
                     universityContact: rawContact,
-                    address: rawEmail,
-                    universityEmail: rawEmail,
-                    universityContact: rawContact,
                     isExistingUniversity: true,
                     registrationId: r._id,
                     players: r.players || [],
-                    coaches: r.coaches || []
+                    coaches: r.coaches || [],
+                    mappedPlayers
                 });
             }
         });
@@ -468,6 +576,9 @@ exports.updateUniversity = async (req, res) => {
             return res.status(404).json({ success: false, message: 'University not found' });
         }
 
+        const oldNorm = university.normalizedName;
+        let nameChanged = false;
+
         if (name && name.trim()) {
             const normName = University.normalize(name);
             const duplicate = await University.findOne({
@@ -480,6 +591,7 @@ exports.updateUniversity = async (req, res) => {
                     message: `Another university with name "${duplicate.name}" already exists.`
                 });
             }
+            nameChanged = university.name !== name.trim() || oldNorm !== normName;
             university.name = name.trim();
             university.normalizedName = normName;
         }
@@ -493,7 +605,21 @@ exports.updateUniversity = async (req, res) => {
         if (status !== undefined) university.status = status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
 
         await university.save();
-        emitUniversityUpdate();
+
+        if (nameChanged) {
+            await PlayerMapping.updateMany(
+                { $or: [{ universityId: id }, { normalizedUniversityName: oldNorm }] },
+                {
+                    $set: {
+                        universityId: university._id,
+                        universityName: university.name,
+                        normalizedUniversityName: university.normalizedName
+                    }
+                }
+            );
+        }
+
+        emitUniversityUpdate(nameChanged);
 
         res.status(200).json({
             success: true,
@@ -549,15 +675,20 @@ exports.deleteUniversity = async (req, res) => {
             return res.status(404).json({ success: false, message: 'University not found' });
         }
 
-        // Check if teams from this university are registered
-        const regCount = await Registration.countDocuments({
-            universityName: { $regex: new RegExp(`^${university.name}$`, 'i') }
-        });
+        // Check if teams or mapped players are linked to this university
+        const [regCount, mappedCount] = await Promise.all([
+            Registration.countDocuments({
+                universityName: { $regex: new RegExp(`^${university.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+            }),
+            PlayerMapping.countDocuments({
+                $or: [{ universityId: id }, { normalizedUniversityName: university.normalizedName }]
+            })
+        ]);
 
-        if (regCount > 0) {
+        if (regCount > 0 || mappedCount > 0) {
             return res.status(400).json({
                 success: false,
-                message: `Cannot delete "${university.name}" because ${regCount} player(s)/team(s) are registered under this university. You can set its status to INACTIVE instead.`
+                message: `Cannot delete "${university.name}" because ${regCount} team(s) and ${mappedCount} mapped player(s) are linked to this university. You can set its status to INACTIVE instead.`
             });
         }
 

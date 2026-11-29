@@ -1,7 +1,7 @@
 const mongoose = require('mongoose');
 const { FoodToken, generateSecureCode } = require('../models/FoodToken');
 const Registration = require('../models/Registration');
-const { MEAL_TYPES, EVENT_NAME, getTodayString, isMealTokenExpired } = require('../config/mealConfig');
+const { MEAL_TYPES, EVENT_NAME, getTodayString, isMealTokenExpired, calculateMealPlanPricing } = require('../config/mealConfig');
 
 // Helper to safely get Socket.io instance
 const emitSocketUpdate = () => {
@@ -33,42 +33,61 @@ exports.getPeople = async (req, res) => {
 
         const people = [];
 
-        // 1. Search Registrations (Players & Coaches)
+        // 1. Search Registrations for participants who opted for meals (foodWilling === 'Yes')
         const regFilter = search ? {
+            'players.foodWilling': 'Yes',
             $or: [
                 { universityName: searchRegex },
                 { 'players.playerName': searchRegex },
-                { 'players.mobileNo': searchRegex },
-                { 'coaches.name': searchRegex },
-                { 'coaches.mobileNo': searchRegex }
+                { 'players.mobileNo': searchRegex }
             ]
-        } : {};
+        } : {
+            'players.foodWilling': 'Yes'
+        };
 
-        const registrations = await Registration.find(regFilter).lean();
+        const registrations = await Registration.find(regFilter).sort({ universityName: 1 }).lean();
 
         for (const reg of registrations) {
-            // Determine team arrival and departure dates as fallback for coaches
+            // Determine team arrival and departure dates as fallback
             const teamArrivalDates = (reg.players || []).map(p => p.arrivalDate).filter(Boolean).sort();
             const teamDepartureDates = (reg.players || []).map(p => p.departureDate).filter(Boolean).sort();
             const fallbackArrival = teamArrivalDates[0] || '';
             const fallbackDeparture = teamDepartureDates[teamDepartureDates.length - 1] || '';
 
-            // Process Players
+            // Process Players who opted for food ('Yes')
             if (Array.isArray(reg.players)) {
                 for (const player of reg.players) {
+                    if (player.foodWilling !== 'Yes') continue;
                     if (!search || searchRegex.test(player.playerName) || searchRegex.test(player.mobileNo) || searchRegex.test(reg.universityName)) {
                         const rawDeparture = (player.departureDate || '').trim();
                         const hasDep = Boolean(rawDeparture);
+                        const effArrival = player.arrivalDate || fallbackArrival;
+                        const priced = calculateMealPlanPricing(player.mealPlan, player.foodWilling, effArrival, rawDeparture || fallbackDeparture);
+                        const optedMealsCount = (priced.mealPlan || []).reduce((cnt, day) => (
+                            cnt +
+                            (day.breakfast !== false ? 1 : 0) +
+                            (day.lunch !== false ? 1 : 0) +
+                            (day.dinner !== false ? 1 : 0)
+                        ), 0);
                         people.push({
                             personType: 'PLAYER',
                             personRef: player._id,
                             registrationId: reg._id,
-                            name: player.playerName,
-                            identifier: player.mobileNo,
+                            name: player.playerName || 'Unnamed Player',
+                            identifier: player.mobileNo || '',
+                            aiuId: player.aiuId || '',
                             roleLabel: 'Player',
                             teamOrSport: reg.universityName,
                             gender: player.gender || '',
-                            arrivalDate: player.arrivalDate || fallbackArrival,
+                            foodWilling: player.foodWilling,
+                            mealPlan: priced.mealPlan,
+                            optedMealsCount,
+                            mealTotalAmount: Number(player.mealTotalAmount) || priced.totalAmount,
+                            mealPaymentMode: player.mealPaymentMode || '',
+                            mealPaymentStatus: player.mealPaymentStatus || '',
+                            mealPaidAt: player.mealPaidAt || null,
+                            mealCollectedBy: player.mealCollectedBy || '',
+                            arrivalDate: effArrival,
                             arrivalTime: player.arrivalTime || '',
                             departureDate: rawDeparture,
                             departureTime: (player.departureTime || '').trim(),
@@ -81,9 +100,10 @@ exports.getPeople = async (req, res) => {
                 }
             }
 
-            // Process Coaches / Managers
+            // Include Coaches / Managers only if explicitly opted for food ('Yes')
             if (Array.isArray(reg.coaches)) {
                 for (const coach of reg.coaches) {
+                    if (coach.foodWilling !== 'Yes') continue;
                     if (!search || searchRegex.test(coach.name) || searchRegex.test(coach.mobileNo) || searchRegex.test(reg.universityName)) {
                         const roleUpper = (coach.role || '').toUpperCase();
                         const isManager = roleUpper.includes('MANAGER');
@@ -97,6 +117,11 @@ exports.getPeople = async (req, res) => {
                             roleLabel: coach.role || (isManager ? 'Manager' : 'Coach'),
                             teamOrSport: reg.universityName,
                             gender: coach.gender || '',
+                            foodWilling: coach.foodWilling,
+                            mealPlan: [],
+                            mealTotalAmount: 0,
+                            mealPaymentMode: '',
+                            mealPaymentStatus: '',
                             arrivalDate: fallbackArrival,
                             departureDate: fallbackDeparture,
                             departureTime: '',
@@ -110,8 +135,14 @@ exports.getPeople = async (req, res) => {
             }
         }
 
-        // Limit results to 200 for performance (allows full contingent results for university searches)
-        const limitedPeople = people.slice(0, 200);
+        // Sort university-wise, then by participant name
+        people.sort((a, b) => (
+            (a.teamOrSport || '').localeCompare(b.teamOrSport || '') ||
+            (a.name || '').localeCompare(b.name || '')
+        ));
+
+        // Allow up to 1000 results so all food-opted universities/players display
+        const limitedPeople = people.slice(0, 1000);
 
         // Fetch ALL existing active tokens for these people across their entire stay
         const personRefs = limitedPeople.map(p => p.personRef);
@@ -422,7 +453,7 @@ exports.issueBulk = async (req, res) => {
             }
 
             if (Array.isArray(reg.players)) {
-                reg.players.forEach(p => participants.push({
+                reg.players.filter(p => p.foodWilling === 'Yes').forEach(p => participants.push({
                     personType: 'PLAYER',
                     personRef: p._id,
                     registrationId: reg._id,
@@ -434,7 +465,7 @@ exports.issueBulk = async (req, res) => {
                 }));
             }
             if (Array.isArray(reg.coaches)) {
-                reg.coaches.forEach(c => {
+                reg.coaches.filter(c => c.foodWilling === 'Yes').forEach(c => {
                     const isManager = (c.role || '').toUpperCase().includes('MANAGER');
                     participants.push({
                         personType: isManager ? 'MANAGER' : 'COACH',
@@ -449,7 +480,7 @@ exports.issueBulk = async (req, res) => {
                 });
             }
         } else if (universityName) {
-            // 3. All people from a specific university
+            // 3. All food-opted people from a specific university
             const trimmedUniv = universityName.trim();
             const registrations = await Registration.find({
                 universityName: new RegExp('^' + trimmedUniv.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i')
@@ -457,7 +488,7 @@ exports.issueBulk = async (req, res) => {
 
             for (const reg of registrations) {
                 if (Array.isArray(reg.players)) {
-                    reg.players.forEach(p => participants.push({
+                    reg.players.filter(p => p.foodWilling === 'Yes').forEach(p => participants.push({
                         personType: 'PLAYER',
                         personRef: p._id,
                         registrationId: reg._id,
@@ -469,7 +500,7 @@ exports.issueBulk = async (req, res) => {
                     }));
                 }
                 if (Array.isArray(reg.coaches)) {
-                    reg.coaches.forEach(c => {
+                    reg.coaches.filter(c => c.foodWilling === 'Yes').forEach(c => {
                         const isManager = (c.role || '').toUpperCase().includes('MANAGER');
                         participants.push({
                             personType: isManager ? 'MANAGER' : 'COACH',
@@ -727,6 +758,14 @@ exports.issueDayTokens = async (req, res) => {
                     printCount: tokenDoc.printCount
                 });
             } else {
+                // Skip issuing if participant has not opted for this meal on this date
+                if (personType === 'PLAYER' && Array.isArray(player?.mealPlan) && player.mealPlan.length > 0) {
+                    const dayMealPlan = player.mealPlan.find(m => m && (m.date === mealDate || m.mealDate === mealDate));
+                    if (dayMealPlan && dayMealPlan[mealType.toLowerCase()] === false) {
+                        continue;
+                    }
+                }
+
                 // Generate unique code & create new token
                 let uniqueCode = '';
                 for (let attempt = 0; attempt < 5; attempt++) {
@@ -1340,5 +1379,282 @@ exports.updatePlayerDeparture = async (req, res) => {
     } catch (error) {
         console.error('Error in updatePlayerDeparture:', error);
         res.status(500).json({ message: 'Failed to update departure details', error: error.message });
+    }
+};
+
+/**
+ * 13. Confirm Meal Payment for a Player (Offline or Online)
+ * POST /api/food-tokens/confirm-payment
+ * POST /api/food-tokens/confirm-offline-payment (legacy alias)
+ */
+exports.confirmPayment = async (req, res) => {
+    try {
+        const { registrationId, personRef, personRefs, paymentMode = 'Offline', orderId, paymentId } = req.body;
+        const targetRefs = Array.isArray(personRefs) && personRefs.length > 0
+            ? personRefs
+            : (personRef ? [personRef] : []);
+
+        if (targetRefs.length === 0) {
+            return res.status(400).json({ message: 'personRef or personRefs is required' });
+        }
+
+        const stringRefs = targetRefs.map(r => String(r));
+        let registrations = [];
+
+        if (registrationId && mongoose.Types.ObjectId.isValid(registrationId)) {
+            const reg = await Registration.findById(registrationId);
+            if (reg) registrations = [reg];
+        }
+
+        if (registrations.length === 0) {
+            registrations = await Registration.find({ 'players._id': { $in: targetRefs } });
+        }
+
+        if (registrations.length === 0) {
+            return res.status(404).json({ message: 'Participant(s) not found in registration' });
+        }
+
+        const collector = (req.user && (req.user.username || req.user.name)) || 'Admin';
+        let updatedCount = 0;
+        let lastPlayer = null;
+
+        for (const reg of registrations) {
+            let modified = false;
+            for (const player of (reg.players || [])) {
+                if (stringRefs.includes(String(player._id))) {
+                    player.mealPaymentMode = paymentMode;
+                    player.mealPaymentStatus = 'Paid';
+                    player.mealPaidAt = new Date();
+                    player.mealCollectedBy = collector;
+                    if (orderId) player.mealOrderId = orderId;
+                    if (paymentId) player.mealPaymentId = paymentId;
+                    modified = true;
+                    updatedCount++;
+                    lastPlayer = player;
+                }
+            }
+            if (modified) {
+                await reg.save();
+            }
+        }
+
+        emitSocketUpdate();
+
+        return res.status(200).json({
+            success: true,
+            message: `${paymentMode} meal payment confirmed for ${updatedCount} participant(s).`,
+            payment: lastPlayer ? {
+                mealPaymentMode: lastPlayer.mealPaymentMode,
+                mealPaymentStatus: lastPlayer.mealPaymentStatus,
+                mealPaidAt: lastPlayer.mealPaidAt,
+                mealCollectedBy: lastPlayer.mealCollectedBy,
+                mealTotalAmount: lastPlayer.mealTotalAmount || 0
+            } : null
+        });
+    } catch (error) {
+        console.error('Error in confirmPayment:', error);
+        res.status(500).json({ message: 'Failed to confirm payment', error: error.message });
+    }
+};
+
+exports.confirmOfflinePayment = exports.confirmPayment;
+
+/**
+ * 14. Generate & Print All Opted Food Tokens for a Player (respecting mealPlan)
+ * POST /api/food-tokens/generate-player-tokens
+ */
+exports.generatePlayerOptedTokens = async (req, res) => {
+    try {
+        const { registrationId, personRef, markPaid = false } = req.body;
+        if (!personRef) {
+            return res.status(400).json({ message: 'personRef is required' });
+        }
+
+        let reg = null;
+        if (registrationId && mongoose.Types.ObjectId.isValid(registrationId)) {
+            reg = await Registration.findById(registrationId);
+        }
+        if (!reg) {
+            reg = await Registration.findOne({ 'players._id': personRef });
+        }
+        if (!reg) {
+            return res.status(404).json({ message: 'Registration not found for player' });
+        }
+
+        const player = (reg.players.id ? reg.players.id(personRef) : null)
+            || (Array.isArray(reg.players) ? reg.players.find(p => String(p._id) === String(personRef)) : null);
+        if (!player) {
+            return res.status(404).json({ message: 'Player not found in registration' });
+        }
+
+        if (player.foodWilling !== 'Yes') {
+            return res.status(400).json({ message: `${player.playerName || 'Player'} has not opted for meals.` });
+        }
+
+        const departureDate = (player.departureDate || '').trim();
+        if (!departureDate) {
+            return res.status(400).json({
+                message: `Cannot generate tokens for ${player.playerName}: Departure date is missing.`
+            });
+        }
+
+        const priced = calculateMealPlanPricing(
+            player.mealPlan,
+            player.foodWilling,
+            player.arrivalDate || departureDate,
+            departureDate
+        );
+
+        const targetMeals = [];
+        for (const day of (priced.mealPlan || [])) {
+            for (const mealType of MEAL_TYPES) {
+                if (day[mealType.toLowerCase()] !== false) {
+                    targetMeals.push({ mealDate: day.date, mealType });
+                }
+            }
+        }
+
+        if (targetMeals.length === 0) {
+            return res.status(400).json({ message: 'No meals are opted in this player’s meal schedule.' });
+        }
+
+        if (markPaid && player.mealPaymentStatus !== 'Paid') {
+            player.mealPaymentMode = player.mealPaymentMode || 'Offline';
+            player.mealPaymentStatus = 'Paid';
+            player.mealPaidAt = new Date();
+            player.mealCollectedBy = (req.user && (req.user.username || req.user.name)) || 'Admin';
+            await reg.save();
+        }
+
+        const existingTokens = await FoodToken.find({
+            personType: 'PLAYER',
+            personRef: player._id,
+            status: { $ne: 'CANCELLED' }
+        });
+
+        const existingByKey = new Map();
+        existingTokens.forEach(t => {
+            existingByKey.set(`${t.mealDate}__${t.mealType}`, t);
+        });
+
+        const adminName = (req.user && (req.user.username || req.user.name)) || 'admin';
+        const newlyIssued = [];
+        const printPayloads = [];
+        let reprintedCount = 0;
+
+        for (const { mealDate, mealType } of targetMeals) {
+            const key = `${mealDate}__${mealType}`;
+            if (existingByKey.has(key)) {
+                const existing = existingByKey.get(key);
+                existing.printCount = (existing.printCount || 1) + 1;
+                existing.lastPrintedAt = new Date();
+                existing.auditLog.push({
+                    action: 'REPRINT',
+                    performedBy: adminName,
+                    timestamp: new Date(),
+                    details: `Generated/reprinted opted meal token (${mealDate} ${mealType})`
+                });
+                await existing.save();
+                reprintedCount++;
+                printPayloads.push({
+                    code: existing.code,
+                    name: existing.name,
+                    identifier: existing.identifier,
+                    teamOrSport: existing.teamOrSport,
+                    block: existing.block,
+                    room: existing.room,
+                    mealType: existing.mealType,
+                    mealDate: existing.mealDate,
+                    eventName: existing.eventName,
+                    issuedAt: existing.issuedAt,
+                    isReprint: true,
+                    printCount: existing.printCount
+                });
+                continue;
+            }
+
+            let uniqueCode = '';
+            for (let attempt = 0; attempt < 5; attempt++) {
+                const candidate = generateSecureCode(10);
+                const exists = await FoodToken.exists({ code: candidate });
+                if (!exists) {
+                    uniqueCode = candidate;
+                    break;
+                }
+            }
+            if (!uniqueCode) uniqueCode = generateSecureCode(12);
+
+            const tokenDoc = await FoodToken.create({
+                code: uniqueCode,
+                personType: 'PLAYER',
+                personRef: player._id,
+                personTypeModel: 'Registration',
+                name: player.playerName || 'Player',
+                identifier: player.mobileNo || '',
+                teamOrSport: reg.universityName,
+                block: player.roomAllocation?.building || '',
+                room: player.roomAllocation?.roomNumber || '',
+                eventName: EVENT_NAME,
+                mealType,
+                mealDate,
+                status: 'ISSUED',
+                issuedBy: adminName,
+                issuedAt: new Date(),
+                printCount: 1,
+                lastPrintedAt: new Date(),
+                auditLog: [{
+                    action: 'ISSUE',
+                    performedBy: adminName,
+                    timestamp: new Date(),
+                    details: `Generated opted meal token for ${reg.universityName} (${mealDate} ${mealType})`
+                }]
+            });
+
+            newlyIssued.push(tokenDoc);
+            printPayloads.push({
+                code: tokenDoc.code,
+                name: tokenDoc.name,
+                identifier: tokenDoc.identifier,
+                teamOrSport: tokenDoc.teamOrSport,
+                block: tokenDoc.block,
+                room: tokenDoc.room,
+                mealType: tokenDoc.mealType,
+                mealDate: tokenDoc.mealDate,
+                eventName: tokenDoc.eventName,
+                issuedAt: tokenDoc.issuedAt
+            });
+        }
+
+        const mealOrder = { Breakfast: 1, Lunch: 2, Dinner: 3 };
+        printPayloads.sort((a, b) => (
+            (a.mealDate || '').localeCompare(b.mealDate || '') ||
+            (mealOrder[a.mealType] || 0) - (mealOrder[b.mealType] || 0)
+        ));
+
+        emitSocketUpdate();
+
+        const msg = newlyIssued.length > 0 && reprintedCount > 0
+            ? `Generated ${newlyIssued.length} new token(s) & prepared ${reprintedCount} existing token(s) for ${player.playerName}.`
+            : newlyIssued.length > 0
+                ? `Generated ${newlyIssued.length} food token(s) for ${player.playerName}.`
+                : `All ${reprintedCount} opted token(s) were already generated — ready to reprint!`;
+
+        return res.status(200).json({
+            success: true,
+            message: msg,
+            issuedCount: newlyIssued.length,
+            reprintedCount,
+            totalOptedMeals: targetMeals.length,
+            payment: {
+                mealPaymentMode: player.mealPaymentMode || '',
+                mealPaymentStatus: player.mealPaymentStatus || '',
+                mealPaidAt: player.mealPaidAt || null,
+                mealCollectedBy: player.mealCollectedBy || ''
+            },
+            printPayloads
+        });
+    } catch (error) {
+        console.error('Error in generatePlayerOptedTokens:', error);
+        res.status(500).json({ message: 'Failed to generate player tokens', error: error.message });
     }
 };

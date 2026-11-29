@@ -8,9 +8,12 @@ const CautionDeposit = require('../models/CautionDeposit');
 const User = require('../models/User');
 const HostelBlock = require('../models/HostelBlock');
 const University = require('../models/University');
+const PlayerMapping = require('../models/PlayerMapping');
+const Payment = require('../models/Payment');
 const { verifyToken, requireAdmin } = require('../Modules/authMiddleware');
 const cryptoUtils = require('../utils/cryptoUtils');
 const smsController = require('../controllers/smsController');
+const { MEAL_PRICES, calculateMealPlanPricing } = require('../config/mealConfig');
 
 const registrationLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -54,6 +57,229 @@ const getMaxDobDateString = () => {
 };
 
 /**
+ * Helper: Applies team-level common travel/accommodation defaults to a player object
+ * when individual player fields are omitted.
+ */
+const mergeCommonPlayerDetails = (player, commonDetails) => {
+    if (!commonDetails || typeof commonDetails !== 'object') return player;
+    const transportMode = player.transportMode || commonDetails.transportMode || '';
+    const needsTransportNo = transportMode === 'Train' || transportMode === 'Flight';
+    return {
+        ...player,
+        transportMode,
+        transportNumber: needsTransportNo
+            ? (player.transportNumber ?? commonDetails.transportNumber ?? '')
+            : (player.transportNumber || ''),
+        arrivalDate: player.arrivalDate || commonDetails.arrivalDate || '',
+        arrivalTime: player.arrivalTime || commonDetails.arrivalTime || '',
+        departureDate: player.departureDate ?? commonDetails.departureDate ?? '',
+        departureTime: player.departureTime ?? commonDetails.departureTime ?? '',
+        accommodation: player.accommodation || commonDetails.accommodation || 'Yes'
+    };
+};
+
+const sanitizeMealPlan = (mealPlan, foodWilling, arrivalDate = '', departureDate = '') => {
+    return calculateMealPlanPricing(mealPlan, foodWilling, arrivalDate, departureDate);
+};
+
+/**
+ * Helper: Creates or links a User login account only when a valid mobile number is provided
+ */
+const createOrLinkParticipantAccount = async ({
+    mobile,
+    name,
+    role,
+    registrationId,
+    participantId,
+    participantType,
+    defaultPassword,
+    createdUserIds,
+    createdCredentials
+}) => {
+    const cleanMobile = String(mobile || '').trim();
+    if (!cleanMobile || !/^[6-9]\d{9}$/.test(cleanMobile)) {
+        return false;
+    }
+
+    const displayName = (name || '').trim() || (role === 'player' ? 'Player' : 'Coach');
+    let existingUser = await User.findOne({ username: cleanMobile });
+
+    if (!existingUser) {
+        const newUser = await User.create({
+            username: cleanMobile,
+            name: displayName,
+            password: defaultPassword,
+            mobile: cleanMobile,
+            role,
+            registrationId,
+            participantId,
+            participantType
+        });
+        createdUserIds.push(newUser._id);
+        createdCredentials.push({
+            name: displayName,
+            mobile: cleanMobile,
+            password: defaultPassword,
+            role
+        });
+        return true;
+    }
+
+    if (['admin', 'superadmin'].includes(existingUser.role)) {
+        console.warn(`Participant registration skipped overriding admin account ${cleanMobile}`);
+        return false;
+    }
+
+    existingUser.registrationId = registrationId;
+    existingUser.participantId = participantId;
+    existingUser.participantType = participantType;
+    if (!existingUser.name && name) existingUser.name = displayName;
+    await existingUser.save();
+    createdCredentials.push({
+        name: existingUser.name || displayName,
+        mobile: cleanMobile,
+        password: defaultPassword,
+        role
+    });
+    return true;
+};
+
+/**
+ * Helper: Validates non-empty player fields without blocking partial/incomplete submissions
+ */
+const validateOptionalPlayerFields = (p, label, { todayStr, maxDobStr, mobileRegex, numberRegex }) => {
+    if (p.playerName && numberRegex.test(p.playerName)) {
+        return `${label}: Name cannot contain numbers`;
+    }
+    if (p.mobileNo && !mobileRegex.test(String(p.mobileNo).trim())) {
+        return `${label}: Mobile number must be exactly 10 digits starting with 6, 7, 8, or 9`;
+    }
+    if (p.dob) {
+        if (p.dob > todayStr) return `${label}: Date of birth cannot be in the future`;
+        if (p.dob > maxDobStr) return `${label}: Player must be at least 15 years old (DOB must be on or before ${maxDobStr})`;
+    }
+    if (p.arrivalDate && p.arrivalDate < todayStr) {
+        return `${label}: Arrival date cannot be in the past`;
+    }
+    if (p.departureDate) {
+        if (p.departureDate < todayStr) return `${label}: Departure date cannot be in the past`;
+        if (p.arrivalDate && p.departureDate < p.arrivalDate) return `${label}: Departure date cannot be before arrival date`;
+    }
+    return null;
+};
+
+/**
+ * Helper: Validates non-empty coach fields without blocking partial/incomplete submissions
+ */
+const validateOptionalCoachFields = (c, label, { mobileRegex, numberRegex }) => {
+    if (c.name && numberRegex.test(c.name)) {
+        return `${label}: Name cannot contain numbers`;
+    }
+    if (c.mobileNo && !mobileRegex.test(String(c.mobileNo).trim())) {
+        return `${label}: Mobile number must be exactly 10 digits starting with 6, 7, 8, or 9`;
+    }
+    if (c.mailId && !/^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,4}$/i.test(String(c.mailId).trim())) {
+        return `${label}: Valid email address is required`;
+    }
+    return null;
+};
+
+/**
+ * Helper: Syncs saved Registration players back to matching PlayerMapping rows
+ */
+const syncSavedPlayersWithMappings = async (regDoc) => {
+    try {
+        if (!regDoc || !regDoc.universityName) return;
+        const normUni = University.normalize(regDoc.universityName);
+        if (!normUni) return;
+
+        const mappings = await PlayerMapping.find({ normalizedUniversityName: normUni });
+        if (!mappings || mappings.length === 0) return;
+
+        const normAiu = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const normName = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+        let regModified = false;
+        let anyMappingUpdated = false;
+
+        for (const mapping of mappings) {
+            let matchedPlayer = null;
+            if (mapping.normalizedAiuId) {
+                matchedPlayer = (regDoc.players || []).find(p => p.aiuId && normAiu(p.aiuId) === mapping.normalizedAiuId);
+            }
+            if (!matchedPlayer && mapping.playerName) {
+                const targetName = normName(mapping.playerName);
+                if (mapping.dob) {
+                    matchedPlayer = (regDoc.players || []).find(
+                        p => normName(p.playerName) === targetName && p.dob === mapping.dob
+                    );
+                }
+                if (!matchedPlayer) {
+                    const nameHits = (regDoc.players || []).filter(p => normName(p.playerName) === targetName);
+                    if (nameHits.length === 1) matchedPlayer = nameHits[0];
+                }
+            }
+
+            let changed = false;
+            if (!mapping.registrationId || String(mapping.registrationId) !== String(regDoc._id)) {
+                mapping.registrationId = regDoc._id;
+                changed = true;
+            }
+            if (matchedPlayer) {
+                if (!mapping.syncedRegistrationPlayerId || String(mapping.syncedRegistrationPlayerId) !== String(matchedPlayer._id)) {
+                    mapping.syncedRegistrationPlayerId = matchedPlayer._id;
+                    changed = true;
+                }
+                if (!matchedPlayer.aiuId && mapping.aiuId) {
+                    matchedPlayer.aiuId = mapping.aiuId;
+                    regModified = true;
+                }
+                if (!mapping.dob && matchedPlayer.dob) {
+                    mapping.dob = matchedPlayer.dob;
+                    changed = true;
+                }
+            }
+            if (changed) {
+                await mapping.save();
+                anyMappingUpdated = true;
+            }
+        }
+
+        if (regModified) {
+            await regDoc.save();
+        }
+        if (anyMappingUpdated || regModified) {
+            try {
+                const io = require('../socket').getIO();
+                io.emit('playerMappingUpdated');
+                io.emit('universityUpdated');
+            } catch (_) {}
+        }
+    } catch (err) {
+        console.error('Note: PlayerMapping sync after registration:', err.message);
+    }
+};
+
+/**
+ * POST /api/registration/calculate-meal-amount
+ * Calculates per-day and total meal amounts on the backend
+ */
+router.post('/calculate-meal-amount', (req, res) => {
+    try {
+        const { mealPlan = [], foodWilling = 'Yes', arrivalDate = '', departureDate = '' } = req.body || {};
+        const calculated = calculateMealPlanPricing(mealPlan, foodWilling, arrivalDate, departureDate);
+        res.status(200).json({
+            prices: MEAL_PRICES,
+            mealPlan: calculated.mealPlan,
+            totalAmount: calculated.totalAmount
+        });
+    } catch (error) {
+        console.error('Error calculating meal amount:', error);
+        res.status(500).json({ error: 'Failed to calculate meal amount' });
+    }
+});
+
+/**
  * GET /api/registration/search-universities
  * Public debounced search for existing universities with sanitized records
  */
@@ -75,23 +301,32 @@ router.get('/search-universities', searchLimiter, async (req, res) => {
             universityContact: uni.universityContact,
             universityEmail: uni.universityEmail || uni.address || '',
             address: uni.address || uni.universityEmail || '',
-            players: (uni.players || []).map(p => ({
-                _id: p._id,
-                playerName: p.playerName,
-                fideId: p.fideId || '',
-                mobileNo: p.mobileNo,
-                gender: p.gender,
-                dob: p.dob,
-                transportMode: p.transportMode,
-                transportNumber: p.transportNumber || '',
-                arrivalDate: p.arrivalDate,
-                arrivalTime: p.arrivalTime,
-                departureDate: p.departureDate,
-                departureTime: p.departureTime,
-                accommodation: p.accommodation,
-                photo: p.photo || '',
-                roomAllocation: p.roomAllocation
-            })),
+            players: (uni.players || []).map(p => {
+                const priced = calculateMealPlanPricing(p.mealPlan, p.foodWilling, p.arrivalDate, p.departureDate);
+                return {
+                    _id: p._id,
+                    playerName: p.playerName,
+                    fideId: p.fideId || '',
+                    aiuId: p.aiuId || '',
+                    mobileNo: p.mobileNo,
+                    gender: p.gender,
+                    dob: p.dob,
+                    foodWilling: p.foodWilling || '',
+                    mealPlan: p.foodWilling === 'Yes' ? priced.mealPlan : [],
+                    mealTotalAmount: p.foodWilling === 'Yes' ? (p.mealTotalAmount || priced.totalAmount) : 0,
+                    mealPaymentMode: p.mealPaymentMode || '',
+                    mealPaymentStatus: p.mealPaymentStatus || '',
+                    transportMode: p.transportMode,
+                    transportNumber: p.transportNumber || '',
+                    arrivalDate: p.arrivalDate,
+                    arrivalTime: p.arrivalTime,
+                    departureDate: p.departureDate,
+                    departureTime: p.departureTime,
+                    accommodation: p.accommodation,
+                    photo: p.photo || '',
+                    roomAllocation: p.roomAllocation
+                };
+            }),
             coaches: (uni.coaches || []).map(c => ({
                 _id: c._id,
                 role: c.role,
@@ -135,23 +370,32 @@ router.get('/university/:id', async (req, res) => {
             universityContact: university.universityContact,
             universityEmail: university.universityEmail || university.address || '',
             address: university.address || university.universityEmail || '',
-            players: (university.players || []).map(p => ({
-                _id: p._id,
-                playerName: p.playerName,
-                fideId: p.fideId || '',
-                mobileNo: p.mobileNo,
-                gender: p.gender,
-                dob: p.dob,
-                transportMode: p.transportMode,
-                transportNumber: p.transportNumber || '',
-                arrivalDate: p.arrivalDate,
-                arrivalTime: p.arrivalTime,
-                departureDate: p.departureDate,
-                departureTime: p.departureTime,
-                accommodation: p.accommodation,
-                photo: p.photo || '',
-                roomAllocation: p.roomAllocation
-            })),
+            players: (university.players || []).map(p => {
+                const priced = calculateMealPlanPricing(p.mealPlan, p.foodWilling, p.arrivalDate, p.departureDate);
+                return {
+                    _id: p._id,
+                    playerName: p.playerName,
+                    fideId: p.fideId || '',
+                    aiuId: p.aiuId || '',
+                    mobileNo: p.mobileNo,
+                    gender: p.gender,
+                    dob: p.dob,
+                    foodWilling: p.foodWilling || '',
+                    mealPlan: p.foodWilling === 'Yes' ? priced.mealPlan : [],
+                    mealTotalAmount: p.foodWilling === 'Yes' ? (p.mealTotalAmount || priced.totalAmount) : 0,
+                    mealPaymentMode: p.mealPaymentMode || '',
+                    mealPaymentStatus: p.mealPaymentStatus || '',
+                    transportMode: p.transportMode,
+                    transportNumber: p.transportNumber || '',
+                    arrivalDate: p.arrivalDate,
+                    arrivalTime: p.arrivalTime,
+                    departureDate: p.departureDate,
+                    departureTime: p.departureTime,
+                    accommodation: p.accommodation,
+                    photo: p.photo || '',
+                    roomAllocation: p.roomAllocation
+                };
+            }),
             coaches: (university.coaches || []).map(c => ({
                 _id: c._id,
                 role: c.role,
@@ -177,7 +421,10 @@ router.get('/university/:id', async (req, res) => {
  */
 router.post('/', registrationLimiter, async (req, res) => {
     try {
-        const { universityId, masterUniversityId, teamDetails, players = [], coaches = [] } = req.body;
+        const { universityId, masterUniversityId, teamDetails, commonPlayerDetails, players: rawPlayers = [], coaches = [], onlinePayment = null } = req.body;
+        const players = Array.isArray(rawPlayers)
+            ? rawPlayers.map(p => (p && !p._id ? mergeCommonPlayerDetails(p, commonPlayerDetails) : p))
+            : [];
 
         const mobileRegex = /^[6-9]\d{9}$/;
         const numberRegex = /[0-9]/;
@@ -257,9 +504,102 @@ router.post('/', registrationLimiter, async (req, res) => {
                 }
             }
 
-            if (genuinelyNewPlayers.length === 0 && genuinelyNewCoaches.length === 0) {
+            // Check if any existing saved player has newly filled previously-empty fields
+            const existingPlayerMap = new Map(existingUniversity.players.map(p => [p._id.toString(), p]));
+            const existingPlayerUpdates = [];
+
+            for (let i = 0; i < submittedExistingPlayers.length; i++) {
+                const sub = submittedExistingPlayers[i];
+                const dbPlayer = existingPlayerMap.get(String(sub._id));
+                if (!dbPlayer) continue;
+
+                const subMobile = String(sub.mobileNo || '').trim();
+                const hadNoMobile = !String(dbPlayer.mobileNo || '').trim();
+                const newlyFilledMobile = hadNoMobile && Boolean(subMobile);
+                const fillableFields = [
+                    'playerName', 'fideId', 'aiuId', 'mobileNo', 'gender', 'dob',
+                    'foodWilling', 'transportMode', 'transportNumber', 'arrivalDate',
+                    'arrivalTime', 'departureDate', 'departureTime', 'accommodation'
+                ];
+
+                const patch = {};
+                let hasPatch = false;
+                for (const field of fillableFields) {
+                    const currentVal = String(dbPlayer[field] || '').trim();
+                    const incomingVal = String(sub[field] || '').trim();
+                    // Players saved without a mobile number may carry a legacy default foodWilling ('No');
+                    // allow setting foodWilling when their mobile/meal selection is completed later.
+                    const allowFoodOverwrite =
+                        field === 'foodWilling' &&
+                        hadNoMobile &&
+                        (incomingVal === 'Yes' || incomingVal === 'No');
+                    if ((!currentVal || allowFoodOverwrite) && incomingVal) {
+                        patch[field] = field === 'mobileNo' || field === 'playerName' || field === 'fideId' || field === 'aiuId'
+                            ? incomingVal
+                            : sub[field];
+                        hasPatch = true;
+                    }
+                }
+
+                const effectiveFoodWilling = patch.foodWilling || dbPlayer.foodWilling;
+                if (
+                    effectiveFoodWilling === 'Yes' &&
+                    (!dbPlayer.mealPlan || dbPlayer.mealPlan.length === 0) &&
+                    Array.isArray(sub.mealPlan) &&
+                    sub.mealPlan.length > 0
+                ) {
+                    const priced = sanitizeMealPlan(
+                        sub.mealPlan,
+                        effectiveFoodWilling,
+                        patch.arrivalDate || sub.arrivalDate || dbPlayer.arrivalDate,
+                        patch.departureDate || sub.departureDate || dbPlayer.departureDate
+                    );
+                    if (priced.mealPlan.length > 0) {
+                        patch.mealPlan = priced.mealPlan;
+                        patch.mealTotalAmount = priced.totalAmount;
+                        if (sub.mealPaymentMode) {
+                            patch.mealPaymentMode = String(sub.mealPaymentMode).trim();
+                            patch.mealPaymentStatus = patch.mealPaymentMode === 'Online' ? 'Paid' : 'Pending';
+                        }
+                        hasPatch = true;
+                    }
+                }
+
+                if (hasPatch) {
+                    const errMsg = validateOptionalPlayerFields(patch, `Existing Player ${i + 1}`, {
+                        todayStr,
+                        maxDobStr,
+                        mobileRegex,
+                        numberRegex
+                    });
+                    if (errMsg) {
+                        return res.status(400).json({ error: errMsg });
+                    }
+                    existingPlayerUpdates.push({ dbPlayer, patch, newlyFilledMobile });
+                }
+            }
+
+            // Also allow filling previously-empty university contact / email
+            const incomingUniContact = String(teamDetails?.universityContact || '').trim();
+            const incomingUniEmail = String(teamDetails?.universityEmail || teamDetails?.email || teamDetails?.address || '').trim();
+            if (incomingUniContact && !mobileRegex.test(incomingUniContact)) {
+                return res.status(400).json({ error: 'University contact must be exactly 10 digits starting with 6, 7, 8, or 9' });
+            }
+            if (incomingUniEmail && incomingUniEmail.includes('@') && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(incomingUniEmail)) {
+                return res.status(400).json({ error: 'Valid university email is required' });
+            }
+            const willUpdateTeamContact = !existingUniversity.universityContact && Boolean(incomingUniContact);
+            const willUpdateTeamEmail = !(existingUniversity.universityEmail || existingUniversity.address) && Boolean(incomingUniEmail);
+
+            if (
+                genuinelyNewPlayers.length === 0 &&
+                genuinelyNewCoaches.length === 0 &&
+                existingPlayerUpdates.length === 0 &&
+                !willUpdateTeamContact &&
+                !willUpdateTeamEmail
+            ) {
                 return res.status(400).json({
-                    error: 'No new players or coaches were added to register for this university.'
+                    error: 'No new details or participants were added to update for this university.'
                 });
             }
 
@@ -277,72 +617,41 @@ router.post('/', registrationLimiter, async (req, res) => {
                 });
             }
 
-            // Validate genuinely new players
+            // Validate non-empty fields for genuinely new players
             for (let i = 0; i < genuinelyNewPlayers.length; i++) {
-                const p = genuinelyNewPlayers[i];
-                if (!p.playerName || numberRegex.test(p.playerName)) {
-                    return res.status(400).json({ error: `New Player ${i + 1}: Name cannot contain numbers` });
-                }
-                if (!p.mobileNo || !mobileRegex.test(p.mobileNo)) {
-                    return res.status(400).json({ error: `New Player ${i + 1}: Mobile number must be exactly 10 digits starting with 6, 7, 8, or 9` });
-                }
-                if (!p.gender) {
-                    return res.status(400).json({ error: `New Player ${i + 1}: Gender is required` });
-                }
-                if (!p.dob) {
-                    return res.status(400).json({ error: `New Player ${i + 1}: DOB is required` });
-                }
-                if (p.dob > todayStr) {
-                    return res.status(400).json({ error: `New Player ${i + 1}: Date of birth cannot be in the future` });
-                }
-                if (p.dob > maxDobStr) {
-                    return res.status(400).json({ error: `New Player ${i + 1}: Player must be at least 15 years old (DOB must be on or before ${maxDobStr})` });
-                }
-                if (!p.transportMode) {
-                    return res.status(400).json({ error: `New Player ${i + 1}: Transport mode is required` });
-                }
-                if ((p.transportMode === 'Train' || p.transportMode === 'Flight') && !p.transportNumber) {
-                    return res.status(400).json({ error: `New Player ${i + 1}: ${p.transportMode} number is required` });
-                }
-                if (!p.arrivalDate || !p.arrivalTime) {
-                    return res.status(400).json({ error: `New Player ${i + 1}: Arrival date and time are required` });
-                }
-                if (p.arrivalDate < todayStr) {
-                    return res.status(400).json({ error: `New Player ${i + 1}: Arrival date cannot be in the past` });
-                }
-                if (p.departureDate) {
-                    if (p.departureDate < todayStr) {
-                        return res.status(400).json({ error: `New Player ${i + 1}: Departure date cannot be in the past` });
-                    }
-                    if (p.arrivalDate && p.departureDate < p.arrivalDate) {
-                        return res.status(400).json({ error: `New Player ${i + 1}: Departure date cannot be before arrival date` });
-                    }
-                }
+                const errMsg = validateOptionalPlayerFields(genuinelyNewPlayers[i], `New Player ${i + 1}`, {
+                    todayStr,
+                    maxDobStr,
+                    mobileRegex,
+                    numberRegex
+                });
+                if (errMsg) return res.status(400).json({ error: errMsg });
             }
 
-            // Validate genuinely new coaches
+            // Validate non-empty fields for genuinely new coaches
             for (let i = 0; i < genuinelyNewCoaches.length; i++) {
-                const c = genuinelyNewCoaches[i];
-                if (!c.role) {
-                    return res.status(400).json({ error: `New Coach/Manager ${i + 1}: Role is required` });
-                }
-                if (!c.name || numberRegex.test(c.name)) {
-                    return res.status(400).json({ error: `New Coach/Manager ${i + 1}: Name cannot contain numbers` });
-                }
-                if (!c.mobileNo || !mobileRegex.test(c.mobileNo)) {
-                    return res.status(400).json({ error: `New Coach/Manager ${i + 1}: Mobile number must be exactly 10 digits starting with 6, 7, 8, or 9` });
-                }
-                if (!c.mailId || !/^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,4}$/i.test(c.mailId)) {
-                    return res.status(400).json({ error: `New Coach/Manager ${i + 1}: Valid email address is required` });
-                }
-                if (!c.gender) {
-                    return res.status(400).json({ error: `New Coach/Manager ${i + 1}: Gender is required` });
-                }
+                const errMsg = validateOptionalCoachFields(genuinelyNewCoaches[i], `New Coach/Manager ${i + 1}`, {
+                    mobileRegex,
+                    numberRegex
+                });
+                if (errMsg) return res.status(400).json({ error: errMsg });
             }
 
-            // Duplicate checks in the submitted new entries
+            // Duplicate checks in the submitted new entries & newly filled existing mobiles
             const seenMobilesInForm = new Map();
             const seenEmailsInForm = new Map();
+
+            for (let i = 0; i < existingPlayerUpdates.length; i++) {
+                const mob = existingPlayerUpdates[i].newlyFilledMobile ? existingPlayerUpdates[i].patch.mobileNo : '';
+                if (mob) {
+                    if (seenMobilesInForm.has(mob)) {
+                        return res.status(400).json({
+                            error: `Duplicate mobile number '${mob}' in form.`
+                        });
+                    }
+                    seenMobilesInForm.set(mob, `Existing Player ${i + 1}`);
+                }
+            }
 
             for (let i = 0; i < genuinelyNewPlayers.length; i++) {
                 const mob = genuinelyNewPlayers[i].mobileNo?.trim();
@@ -428,138 +737,161 @@ router.post('/', registrationLimiter, async (req, res) => {
             }
 
             // Build new subdocuments to append
-            const playersToPush = genuinelyNewPlayers.map(p => ({
-                _id: new mongoose.Types.ObjectId(),
-                playerName: p.playerName.trim(),
-                fideId: (p.fideId || '').trim(),
-                mobileNo: p.mobileNo.trim(),
-                gender: p.gender,
-                dob: p.dob,
-                transportMode: p.transportMode,
-                transportNumber: p.transportNumber || '',
-                arrivalDate: p.arrivalDate,
-                arrivalTime: p.arrivalTime,
-                departureDate: p.departureDate,
-                departureTime: p.departureTime,
-                accommodation: p.accommodation || 'Yes',
-                photo: p.photo || ''
-            }));
+            const playersToPush = genuinelyNewPlayers.map(p => {
+                const priced = sanitizeMealPlan(p.mealPlan, p.foodWilling, p.arrivalDate, p.departureDate);
+                return {
+                    _id: new mongoose.Types.ObjectId(),
+                    playerName: (p.playerName || '').trim(),
+                    fideId: (p.fideId || '').trim(),
+                    aiuId: (p.aiuId || '').trim(),
+                    mobileNo: (p.mobileNo || '').trim(),
+                    gender: p.gender || '',
+                    dob: p.dob || '',
+                    foodWilling: p.foodWilling || '',
+                    mealPlan: priced.mealPlan,
+                    mealTotalAmount: priced.totalAmount,
+                    mealPaymentMode: p.foodWilling === 'Yes' ? (p.mealPaymentMode || '') : '',
+                    mealPaymentStatus: p.foodWilling === 'Yes' && p.mealPaymentMode ? (p.mealPaymentMode === 'Online' ? 'Paid' : 'Pending') : '',
+                    transportMode: p.transportMode || '',
+                    transportNumber: p.transportNumber || '',
+                    arrivalDate: p.arrivalDate || '',
+                    arrivalTime: p.arrivalTime || '',
+                    departureDate: p.departureDate || '',
+                    departureTime: p.departureTime || '',
+                    accommodation: p.accommodation || 'Yes',
+                    photo: p.photo || ''
+                };
+            });
 
             const coachesToPush = genuinelyNewCoaches.map(c => ({
                 _id: new mongoose.Types.ObjectId(),
-                role: c.role,
-                name: c.name.trim(),
-                mobileNo: c.mobileNo.trim(),
-                mailId: c.mailId.trim().toLowerCase(),
-                gender: c.gender,
+                role: c.role || 'Coach',
+                name: (c.name || '').trim(),
+                mobileNo: (c.mobileNo || '').trim(),
+                mailId: (c.mailId || '').trim().toLowerCase(),
+                gender: c.gender || '',
                 foodType: c.foodType || 'Veg',
                 accommodation: c.accommodation || 'Yes',
                 photo: c.photo || ''
             }));
 
-            const updateOps = {};
-            if (playersToPush.length > 0) updateOps.players = { $each: playersToPush };
-            if (coachesToPush.length > 0) updateOps.coaches = { $each: coachesToPush };
+            // Validate online Razorpay payment if any player opted for Online mode
+            const onlineAmountInCaseA =
+                existingPlayerUpdates.reduce((sum, item) => (
+                    sum + (item.patch.mealPaymentMode === 'Online' ? Number(item.patch.mealTotalAmount || 0) : 0)
+                ), 0) +
+                playersToPush.reduce((sum, p) => (
+                    sum + (p.mealPaymentMode === 'Online' ? Number(p.mealTotalAmount || 0) : 0)
+                ), 0);
 
-            // Atomically append new players and coaches into the SAME university document
-            const updatedRegistration = await Registration.findByIdAndUpdate(
-                existingUniversity._id,
-                { $push: updateOps },
-                { returnDocument: 'after', runValidators: true }
-            );
+            let verifiedOnlinePaymentCaseA = null;
+            if (onlineAmountInCaseA > 0) {
+                if (!onlinePayment?.orderId || !onlinePayment?.paymentId) {
+                    return res.status(400).json({ error: 'Online payment verification details are required.' });
+                }
+                verifiedOnlinePaymentCaseA = await Payment.findOne({
+                    orderId: String(onlinePayment.orderId).trim(),
+                    paymentId: String(onlinePayment.paymentId).trim(),
+                    status: 'PAID',
+                    signatureVerified: true,
+                    registrationId: null
+                });
+                if (!verifiedOnlinePaymentCaseA) {
+                    return res.status(400).json({ error: 'Online payment could not be verified. Please complete payment before submitting.' });
+                }
+                if (Number(verifiedOnlinePaymentCaseA.actualAmount) !== Number(onlineAmountInCaseA)) {
+                    return res.status(400).json({ error: 'Paid meal amount does not match registration meal total.' });
+                }
+                existingPlayerUpdates.forEach(item => {
+                    if (item.patch.mealPaymentMode === 'Online') {
+                        item.patch.mealPaidAt = verifiedOnlinePaymentCaseA.paidAt || new Date();
+                        item.patch.mealCollectedBy = 'Razorpay Online';
+                    }
+                });
+                playersToPush.forEach(p => {
+                    if (p.mealPaymentMode === 'Online') {
+                        p.mealPaidAt = verifiedOnlinePaymentCaseA.paidAt || new Date();
+                        p.mealCollectedBy = 'Razorpay Online';
+                    }
+                });
+            }
 
-            // Create accounts ONLY for new participants (with rollback on failure)
+            // Apply patches to existing university & existing players with newly filled fields
+            if (willUpdateTeamContact) existingUniversity.universityContact = incomingUniContact;
+            if (willUpdateTeamEmail) {
+                existingUniversity.universityEmail = incomingUniEmail;
+                existingUniversity.address = incomingUniEmail;
+            }
+            const newlyMobileFilledPlayers = [];
+            for (const item of existingPlayerUpdates) {
+                Object.assign(item.dbPlayer, item.patch);
+                if (item.newlyFilledMobile) {
+                    newlyMobileFilledPlayers.push(item.dbPlayer);
+                }
+            }
+            if (playersToPush.length > 0) existingUniversity.players.push(...playersToPush);
+            if (coachesToPush.length > 0) existingUniversity.coaches.push(...coachesToPush);
+
+            const updatedRegistration = await existingUniversity.save();
+            if (verifiedOnlinePaymentCaseA) {
+                verifiedOnlinePaymentCaseA.registrationId = updatedRegistration._id;
+                await verifiedOnlinePaymentCaseA.save();
+            }
+
+            // Create accounts ONLY for participants that provided a mobile number (with rollback on failure)
             const createdUserIds = [];
             const pushedPlayerIds = playersToPush.map(p => p._id);
             const pushedCoachIds = coachesToPush.map(c => c._id);
             let accountsCreated = 0;
-            const sampleCredentials = [];
+            const createdCredentials = [];
 
             try {
-                for (const p of playersToPush) {
-                    const mobile = p.mobileNo;
-                    let existingUser = await User.findOne({ username: mobile });
-                    if (!existingUser) {
-                        const newUser = await User.create({
-                            username: mobile,
-                            name: p.playerName,
-                            password: defaultPassword,
-                            mobile: mobile,
-                            role: 'player',
-                            registrationId: existingUniversity._id,
-                            participantId: p._id,
-                            participantType: 'player'
-                        });
-                        createdUserIds.push(newUser._id);
-                        accountsCreated++;
-                        if (sampleCredentials.length === 0) {
-                            sampleCredentials.push({
-                                name: p.playerName,
-                                mobile: mobile,
-                                password: defaultPassword,
-                                role: 'player'
-                            });
-                        }
-                    } else {
-                        if (['admin', 'superadmin'].includes(existingUser.role)) {
-                            continue;
-                        }
-                        existingUser.registrationId = existingUniversity._id;
-                        existingUser.participantId = p._id;
-                        existingUser.participantType = 'player';
-                        await existingUser.save();
-                        accountsCreated++;
-                    }
+                for (const p of [...newlyMobileFilledPlayers, ...playersToPush]) {
+                    const created = await createOrLinkParticipantAccount({
+                        mobile: p.mobileNo,
+                        name: p.playerName,
+                        role: 'player',
+                        registrationId: existingUniversity._id,
+                        participantId: p._id,
+                        participantType: 'player',
+                        defaultPassword,
+                        createdUserIds,
+                        createdCredentials
+                    });
+                    if (created) accountsCreated++;
                 }
 
                 for (const c of coachesToPush) {
-                    const mobile = c.mobileNo;
-                    let existingUser = await User.findOne({ username: mobile });
-                    if (!existingUser) {
-                        const newUser = await User.create({
-                            username: mobile,
-                            name: c.name,
-                            password: defaultPassword,
-                            mobile: mobile,
-                            role: 'coach',
-                            registrationId: existingUniversity._id,
-                            participantId: c._id,
-                            participantType: 'coach'
-                        });
-                        createdUserIds.push(newUser._id);
-                        accountsCreated++;
-                        if (sampleCredentials.length === 0) {
-                            sampleCredentials.push({
-                                name: c.name,
-                                mobile: mobile,
-                                password: defaultPassword,
-                                role: 'coach'
-                            });
-                        }
-                    } else {
-                        if (['admin', 'superadmin'].includes(existingUser.role)) {
-                            continue;
-                        }
-                        existingUser.registrationId = existingUniversity._id;
-                        existingUser.participantId = c._id;
-                        existingUser.participantType = 'coach';
-                        await existingUser.save();
-                        accountsCreated++;
-                    }
+                    const created = await createOrLinkParticipantAccount({
+                        mobile: c.mobileNo,
+                        name: c.name,
+                        role: 'coach',
+                        registrationId: existingUniversity._id,
+                        participantId: c._id,
+                        participantType: 'coach',
+                        defaultPassword,
+                        createdUserIds,
+                        createdCredentials
+                    });
+                    if (created) accountsCreated++;
                 }
             } catch (creationErr) {
                 console.error('Account creation failed during existing university update. Rolling back:', creationErr);
                 if (createdUserIds.length > 0) {
                     await User.deleteMany({ _id: { $in: createdUserIds } });
                 }
-                await Registration.findByIdAndUpdate(existingUniversity._id, {
-                    $pull: {
-                        players: { _id: { $in: pushedPlayerIds } },
-                        coaches: { _id: { $in: pushedCoachIds } }
-                    }
-                });
+                if (pushedPlayerIds.length > 0 || pushedCoachIds.length > 0) {
+                    await Registration.findByIdAndUpdate(existingUniversity._id, {
+                        $pull: {
+                            ...(pushedPlayerIds.length > 0 ? { players: { _id: { $in: pushedPlayerIds } } } : {}),
+                            ...(pushedCoachIds.length > 0 ? { coaches: { _id: { $in: pushedCoachIds } } } : {})
+                        }
+                    });
+                }
                 throw creationErr;
             }
+
+            await syncSavedPlayersWithMappings(updatedRegistration);
 
             try {
                 require('../socket').getIO().emit('dataUpdated');
@@ -576,7 +908,8 @@ router.post('/', registrationLimiter, async (req, res) => {
                     newPlayersAdded: playersToPush.length,
                     newCoachesAdded: coachesToPush.length,
                     accountsCreated,
-                    sampleCredentials: sampleCredentials[0] || null,
+                    createdCredentials,
+                    sampleCredentials: createdCredentials[0] || null,
                     isExistingUniversity: true
                 }
             });
@@ -619,15 +952,13 @@ router.post('/', registrationLimiter, async (req, res) => {
             });
         }
 
-        if (!teamDetails?.universityContact || !mobileRegex.test(teamDetails.universityContact)) {
+        const uniContactVal = String(teamDetails?.universityContact || '').trim();
+        if (uniContactVal && !mobileRegex.test(uniContactVal)) {
             return res.status(400).json({ error: 'University contact must be exactly 10 digits starting with 6, 7, 8, or 9' });
         }
 
         const uniEmailVal = (teamDetails?.universityEmail || teamDetails?.email || teamDetails?.address || '').trim();
-        if (!uniEmailVal) {
-            return res.status(400).json({ error: 'University email is required' });
-        }
-        if (uniEmailVal.includes('@') && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(uniEmailVal)) {
+        if (uniEmailVal && uniEmailVal.includes('@') && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(uniEmailVal)) {
             return res.status(400).json({ error: 'Valid university email is required' });
         }
 
@@ -641,83 +972,31 @@ router.post('/', registrationLimiter, async (req, res) => {
             });
         }
 
-        // Validate that new university has at least 4 players and max 6 players, and at least 1 coach/manager
-        if (!Array.isArray(players) || players.length < 4) {
-            return res.status(400).json({ error: 'Minimum 4 players are required for new university registration.' });
-        }
-
-        if (players.length > 6) {
+        if (Array.isArray(players) && players.length > 6) {
             return res.status(400).json({ error: 'Maximum 6 players are allowed for university registration (4 Main + 2 Reserves).' });
         }
 
-        if (!Array.isArray(coaches) || coaches.length < 1) {
-            return res.status(400).json({ error: 'At least 1 Coach/Manager is required for new university registration.' });
-        }
-
-        if (coaches.length > 2) {
+        if (Array.isArray(coaches) && coaches.length > 2) {
             return res.status(400).json({ error: 'Maximum 2 Coach/Manager members are allowed for university registration.' });
         }
 
         for (let i = 0; i < players.length; i++) {
-                const p = players[i];
-                if (!p.playerName || numberRegex.test(p.playerName)) {
-                    return res.status(400).json({ error: `Player ${i + 1}: Name cannot contain numbers` });
-                }
-                if (!p.mobileNo || !mobileRegex.test(p.mobileNo)) {
-                    return res.status(400).json({ error: `Player ${i + 1}: Mobile number must be exactly 10 digits starting with 6, 7, 8, or 9` });
-                }
-                if (!p.gender) {
-                    return res.status(400).json({ error: `Player ${i + 1}: Gender is required` });
-                }
-                if (!p.dob) {
-                    return res.status(400).json({ error: `Player ${i + 1}: DOB is required` });
-                }
-                if (p.dob > todayStr) {
-                    return res.status(400).json({ error: `Player ${i + 1}: Date of birth cannot be in the future` });
-                }
-                if (p.dob > maxDobStr) {
-                    return res.status(400).json({ error: `Player ${i + 1}: Player must be at least 15 years old (DOB must be on or before ${maxDobStr})` });
-                }
-                if (!p.transportMode) {
-                    return res.status(400).json({ error: `Player ${i + 1}: Transport mode is required` });
-                }
-                if ((p.transportMode === 'Train' || p.transportMode === 'Flight') && !p.transportNumber) {
-                    return res.status(400).json({ error: `Player ${i + 1}: ${p.transportMode} number is required` });
-                }
-                if (!p.arrivalDate || !p.arrivalTime) {
-                    return res.status(400).json({ error: `Player ${i + 1}: Arrival date and time are required` });
-                }
-                if (p.arrivalDate < todayStr) {
-                    return res.status(400).json({ error: `Player ${i + 1}: Arrival date cannot be in the past` });
-                }
-                if (p.departureDate) {
-                    if (p.departureDate < todayStr) {
-                        return res.status(400).json({ error: `Player ${i + 1}: Departure date cannot be in the past` });
-                    }
-                    if (p.arrivalDate && p.departureDate < p.arrivalDate) {
-                        return res.status(400).json({ error: `Player ${i + 1}: Departure date cannot be before arrival date` });
-                    }
-                }
-            }
+            const errMsg = validateOptionalPlayerFields(players[i], `Player ${i + 1}`, {
+                todayStr,
+                maxDobStr,
+                mobileRegex,
+                numberRegex
+            });
+            if (errMsg) return res.status(400).json({ error: errMsg });
+        }
 
-            for (let i = 0; i < coaches.length; i++) {
-                const c = coaches[i];
-                if (!c.role) {
-                    return res.status(400).json({ error: `Coach/Manager ${i + 1}: Role is required` });
-                }
-                if (!c.name || numberRegex.test(c.name)) {
-                    return res.status(400).json({ error: `Coach/Manager ${i + 1}: Name cannot contain numbers` });
-                }
-                if (!c.mobileNo || !mobileRegex.test(c.mobileNo)) {
-                    return res.status(400).json({ error: `Coach/Manager ${i + 1}: Mobile number must be exactly 10 digits starting with 6, 7, 8, or 9` });
-                }
-                if (!c.mailId || !/^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,4}$/i.test(c.mailId)) {
-                    return res.status(400).json({ error: `Coach/Manager ${i + 1}: Valid email address is required` });
-                }
-                if (!c.gender) {
-                    return res.status(400).json({ error: `Coach/Manager ${i + 1}: Gender is required` });
-                }
-            }
+        for (let i = 0; i < coaches.length; i++) {
+            const errMsg = validateOptionalCoachFields(coaches[i], `Coach/Manager ${i + 1}`, {
+                mobileRegex,
+                numberRegex
+            });
+            if (errMsg) return res.status(400).json({ error: errMsg });
+        }
 
         // Duplicate checks within submission
         const seenMobilesInForm = new Map();
@@ -807,32 +1086,75 @@ router.post('/', registrationLimiter, async (req, res) => {
             }
         }
 
-        const newRegistration = new Registration({
-            universityName: (masterUniversity?.name || teamDetails.universityName).trim(),
-            universityContact: teamDetails.universityContact.trim(),
-            universityEmail: uniEmailVal,
-            address: teamDetails.address ? teamDetails.address.trim() : uniEmailVal,
-            players: (players || []).map(p => ({
-                playerName: p.playerName.trim(),
+        const mappedNewPlayers = (players || []).map(p => {
+            const priced = sanitizeMealPlan(p.mealPlan, p.foodWilling, p.arrivalDate, p.departureDate);
+            return {
+                playerName: (p.playerName || '').trim(),
                 fideId: (p.fideId || '').trim(),
-                mobileNo: p.mobileNo.trim(),
-                gender: p.gender,
-                dob: p.dob,
-                transportMode: p.transportMode,
+                aiuId: (p.aiuId || '').trim(),
+                mobileNo: (p.mobileNo || '').trim(),
+                gender: p.gender || '',
+                dob: p.dob || '',
+                foodWilling: p.foodWilling || '',
+                mealPlan: priced.mealPlan,
+                mealTotalAmount: priced.totalAmount,
+                mealPaymentMode: p.foodWilling === 'Yes' ? (p.mealPaymentMode || '') : '',
+                mealPaymentStatus: p.foodWilling === 'Yes' && p.mealPaymentMode ? (p.mealPaymentMode === 'Online' ? 'Paid' : 'Pending') : '',
+                mealPaidAt: null,
+                mealCollectedBy: '',
+                transportMode: p.transportMode || '',
                 transportNumber: p.transportNumber || '',
-                arrivalDate: p.arrivalDate,
-                arrivalTime: p.arrivalTime,
-                departureDate: p.departureDate,
-                departureTime: p.departureTime,
+                arrivalDate: p.arrivalDate || '',
+                arrivalTime: p.arrivalTime || '',
+                departureDate: p.departureDate || '',
+                departureTime: p.departureTime || '',
                 accommodation: p.accommodation || 'Yes',
                 photo: p.photo || ''
-            })),
+            };
+        });
+
+        const onlineAmountInCaseC = mappedNewPlayers.reduce((sum, p) => (
+            sum + (p.mealPaymentMode === 'Online' ? Number(p.mealTotalAmount || 0) : 0)
+        ), 0);
+
+        let verifiedOnlinePaymentCaseC = null;
+        if (onlineAmountInCaseC > 0) {
+            if (!onlinePayment?.orderId || !onlinePayment?.paymentId) {
+                return res.status(400).json({ error: 'Online payment verification details are required.' });
+            }
+            verifiedOnlinePaymentCaseC = await Payment.findOne({
+                orderId: String(onlinePayment.orderId).trim(),
+                paymentId: String(onlinePayment.paymentId).trim(),
+                status: 'PAID',
+                signatureVerified: true,
+                registrationId: null
+            });
+            if (!verifiedOnlinePaymentCaseC) {
+                return res.status(400).json({ error: 'Online payment could not be verified. Please complete payment before submitting.' });
+            }
+            if (Number(verifiedOnlinePaymentCaseC.actualAmount) !== Number(onlineAmountInCaseC)) {
+                return res.status(400).json({ error: 'Paid meal amount does not match registration meal total.' });
+            }
+            mappedNewPlayers.forEach(p => {
+                if (p.mealPaymentMode === 'Online') {
+                    p.mealPaidAt = verifiedOnlinePaymentCaseC.paidAt || new Date();
+                    p.mealCollectedBy = 'Razorpay Online';
+                }
+            });
+        }
+
+        const newRegistration = new Registration({
+            universityName: (masterUniversity?.name || teamDetails.universityName).trim(),
+            universityContact: uniContactVal,
+            universityEmail: uniEmailVal,
+            address: teamDetails.address ? teamDetails.address.trim() : uniEmailVal,
+            players: mappedNewPlayers,
             coaches: (coaches || []).map(c => ({
-                role: c.role,
-                name: c.name.trim(),
-                mobileNo: c.mobileNo.trim(),
-                mailId: c.mailId.trim().toLowerCase(),
-                gender: c.gender,
+                role: c.role || 'Coach',
+                name: (c.name || '').trim(),
+                mobileNo: (c.mobileNo || '').trim(),
+                mailId: (c.mailId || '').trim().toLowerCase(),
+                gender: c.gender || '',
                 foodType: c.foodType || 'Veg',
                 accommodation: c.accommodation || 'Yes',
                 photo: c.photo || ''
@@ -840,91 +1162,49 @@ router.post('/', registrationLimiter, async (req, res) => {
         });
 
         const savedRegistration = await newRegistration.save();
+        if (verifiedOnlinePaymentCaseC) {
+            verifiedOnlinePaymentCaseC.registrationId = savedRegistration._id;
+            await verifiedOnlinePaymentCaseC.save();
+        }
 
         let accountsCreated = 0;
-        const sampleCredentials = [];
+        const createdCredentials = [];
         const createdUserIds = [];
 
         try {
-            // 1. Create or link user accounts for each player
+            // 1. Create or link user accounts ONLY for players with a valid mobile number
             if (Array.isArray(savedRegistration.players)) {
                 for (const player of savedRegistration.players) {
-                    const mobile = String(player.mobileNo).trim();
-                    let existingUser = await User.findOne({ username: mobile });
-
-                    if (!existingUser) {
-                        const newUser = await User.create({
-                            username: mobile,
-                            name: player.playerName,
-                            password: defaultPassword,
-                            mobile: mobile,
-                            role: 'player',
-                            registrationId: savedRegistration._id,
-                            participantId: player._id,
-                            participantType: 'player'
-                        });
-                        createdUserIds.push(newUser._id);
-                        accountsCreated++;
-                        if (sampleCredentials.length === 0) {
-                            sampleCredentials.push({
-                                name: player.playerName,
-                                mobile: mobile,
-                                password: defaultPassword,
-                                role: 'player'
-                            });
-                        }
-                    } else {
-                        if (['admin', 'superadmin'].includes(existingUser.role)) {
-                            console.warn(`Participant registration skipped overriding admin account ${mobile}`);
-                            continue;
-                        }
-                        existingUser.registrationId = savedRegistration._id;
-                        existingUser.participantId = player._id;
-                        existingUser.participantType = 'player';
-                        await existingUser.save();
-                        accountsCreated++;
-                    }
+                    const created = await createOrLinkParticipantAccount({
+                        mobile: player.mobileNo,
+                        name: player.playerName,
+                        role: 'player',
+                        registrationId: savedRegistration._id,
+                        participantId: player._id,
+                        participantType: 'player',
+                        defaultPassword,
+                        createdUserIds,
+                        createdCredentials
+                    });
+                    if (created) accountsCreated++;
                 }
             }
 
-            // 2. Create or link user accounts for each coach/manager
+            // 2. Create or link user accounts ONLY for coaches/managers with a valid mobile number
             if (Array.isArray(savedRegistration.coaches)) {
                 for (const coach of savedRegistration.coaches) {
-                    const mobile = String(coach.mobileNo).trim();
-                    let existingUser = await User.findOne({ username: mobile });
-
-                    if (!existingUser) {
-                        const newUser = await User.create({
-                            username: mobile,
-                            name: coach.name,
-                            password: defaultPassword,
-                            mobile: mobile,
-                            role: 'coach',
-                            registrationId: savedRegistration._id,
-                            participantId: coach._id,
-                            participantType: 'coach'
-                        });
-                        createdUserIds.push(newUser._id);
-                        accountsCreated++;
-                        if (sampleCredentials.length === 0) {
-                            sampleCredentials.push({
-                                name: coach.name,
-                                mobile: mobile,
-                                password: defaultPassword,
-                                role: 'coach'
-                            });
-                        }
-                    } else {
-                        if (['admin', 'superadmin'].includes(existingUser.role)) {
-                            console.warn(`Participant registration skipped overriding admin account ${mobile}`);
-                            continue;
-                        }
-                        existingUser.registrationId = savedRegistration._id;
-                        existingUser.participantId = coach._id;
-                        existingUser.participantType = 'coach';
-                        await existingUser.save();
-                        accountsCreated++;
-                    }
+                    const created = await createOrLinkParticipantAccount({
+                        mobile: coach.mobileNo,
+                        name: coach.name,
+                        role: 'coach',
+                        registrationId: savedRegistration._id,
+                        participantId: coach._id,
+                        participantType: 'coach',
+                        defaultPassword,
+                        createdUserIds,
+                        createdCredentials
+                    });
+                    if (created) accountsCreated++;
                 }
             }
         } catch (creationErr) {
@@ -958,6 +1238,8 @@ router.post('/', registrationLimiter, async (req, res) => {
             console.error('Note: University Master team count sync:', uErr.message);
         }
 
+        await syncSavedPlayersWithMappings(savedRegistration);
+
         // Emit event for real-time update
         try {
             require('../socket').getIO().emit('dataUpdated');
@@ -973,7 +1255,8 @@ router.post('/', registrationLimiter, async (req, res) => {
                 totalPlayers: savedRegistration.players?.length || 0,
                 totalCoaches: savedRegistration.coaches?.length || 0,
                 accountsCreated,
-                sampleCredentials: sampleCredentials[0] || null,
+                createdCredentials,
+                sampleCredentials: createdCredentials[0] || null,
                 isExistingUniversity: false
             }
         });
@@ -991,13 +1274,82 @@ router.post('/', registrationLimiter, async (req, res) => {
 
 router.get('/', verifyToken, requireAdmin, async (req, res) => {
     try {
-        const registrations = await Registration.find().sort({ createdAt: -1 });
-        res.status(200).json(registrations);
+        const [registrations, participantUsers] = await Promise.all([
+            Registration.find().sort({ createdAt: -1 }).lean(),
+            User.find({ role: { $in: ['player', 'coach'] } })
+                .select('participantId username mobile')
+                .lean()
+        ]);
+
+        const participantIdsWithCreds = new Set();
+        const mobilesWithCreds = new Set();
+        participantUsers.forEach(u => {
+            if (u.participantId) participantIdsWithCreds.add(String(u.participantId));
+            if (u.username) mobilesWithCreds.add(String(u.username).trim());
+            if (u.mobile) mobilesWithCreds.add(String(u.mobile).trim());
+        });
+
+        const enrichedRegistrations = registrations.map(reg => ({
+            ...reg,
+            players: (reg.players || []).map(p => {
+                const mob = String(p.mobileNo || '').trim();
+                const hasCreds = participantIdsWithCreds.has(String(p._id)) || (Boolean(mob) && mobilesWithCreds.has(mob));
+                return {
+                    ...p,
+                    hasLoginCredentials: hasCreds
+                };
+            }),
+            coaches: (reg.coaches || []).map(c => {
+                const mob = String(c.mobileNo || '').trim();
+                const hasCreds = participantIdsWithCreds.has(String(c._id)) || (Boolean(mob) && mobilesWithCreds.has(mob));
+                return {
+                    ...c,
+                    hasLoginCredentials: hasCreds
+                };
+            })
+        }));
+
+        res.status(200).json(enrichedRegistrations);
     } catch (error) {
         console.error('Error fetching registrations:', error);
         res.status(500).json({ message: 'Failed to fetch registrations' });
     }
 });
+
+const verifyParticipantRoomEligibility = async (registrationDoc, personId, role) => {
+    if (!registrationDoc) {
+        return 'Registration record not found.';
+    }
+    const isPlayer = role === 'Player';
+    const person = isPlayer
+        ? (registrationDoc.players || []).find(p => String(p._id) === String(personId))
+        : (registrationDoc.coaches || []).find(c => String(c._id) === String(personId));
+    if (!person) {
+        return 'Participant record not found.';
+    }
+    const mob = String(person.mobileNo || '').trim();
+    if (!mob) {
+        return `${person.playerName || person.name || 'Participant'} is missing a mobile number and cannot be mapped to a room.`;
+    }
+    const hasFoodChoice = isPlayer
+        ? (person.foodWilling === 'Yes' || person.foodWilling === 'No')
+        : (Boolean(person.foodType && String(person.foodType).trim()) || person.foodWilling === 'Yes' || person.foodWilling === 'No');
+    if (!hasFoodChoice) {
+        return `${person.playerName || person.name || 'Participant'} has not selected a food option and cannot be mapped to a room.`;
+    }
+    const hasCredentials = await User.exists({
+        role: { $in: ['player', 'coach'] },
+        $or: [
+            { participantId: person._id },
+            { username: mob },
+            { mobile: mob }
+        ]
+    });
+    if (!hasCredentials) {
+        return `${person.playerName || person.name || 'Participant'} does not have login credentials generated and cannot be mapped to a room.`;
+    }
+    return null;
+};
 
 router.put('/assign-room', verifyToken, requireAdmin, async (req, res) => {
     try {
@@ -1005,6 +1357,12 @@ router.put('/assign-room', verifyToken, requireAdmin, async (req, res) => {
 
         if (!registrationId || !personId || !role || !building || !floor || !roomNumber) {
             return res.status(400).json({ message: 'Missing required fields for room allocation' });
+        }
+
+        const targetReg = await Registration.findById(registrationId).lean();
+        const eligibilityErr = await verifyParticipantRoomEligibility(targetReg, personId, role);
+        if (eligibilityErr) {
+            return res.status(400).json({ message: eligibilityErr });
         }
 
         // Verify capacity dynamically from block definition (default 4 per room)
@@ -1105,6 +1463,14 @@ router.put('/bulk-assign-room', verifyToken, requireAdmin, async (req, res) => {
         // Count current occupants in this room (excluding any participant that is in allocations)
         const allocationPersonIds = new Set(allocations.map(a => a.personId.toString()));
         const allRegistrations = await Registration.find({});
+        const regById = new Map(allRegistrations.map(r => [String(r._id), r]));
+        for (const item of allocations) {
+            const targetReg = regById.get(String(item.registrationId));
+            const eligibilityErr = await verifyParticipantRoomEligibility(targetReg, item.personId, item.role);
+            if (eligibilityErr) {
+                return res.status(400).json({ message: eligibilityErr });
+            }
+        }
         let currentOccupants = 0;
 
         allRegistrations.forEach(reg => {
@@ -1887,10 +2253,10 @@ router.delete('/caution-deposit', verifyToken, requireAdmin, async (req, res) =>
     }
 });
 
-// GET all caution deposits directly from CautionDeposit collection
+// GET all caution deposits directly from CautionDeposit collection (Teams only)
 router.get('/caution-deposits-list', verifyToken, requireAdmin, async (req, res) => {
     try {
-        const deposits = await CautionDeposit.find({}).sort({ updatedAt: -1 }).populate('registrationId', 'universityName universityContact address');
+        const deposits = await CautionDeposit.find({ targetType: { $ne: 'Coach' } }).sort({ updatedAt: -1 }).populate('registrationId', 'universityName universityContact address');
         res.status(200).json(deposits);
     } catch (error) {
         console.error('Error fetching caution deposits list:', error);
@@ -1901,6 +2267,9 @@ router.get('/caution-deposits-list', verifyToken, requireAdmin, async (req, res)
 // Auto-sync existing registrations into CautionDeposit collection on startup
 const syncExistingCautionDeposits = async () => {
     try {
+        // Clean up any legacy coach caution records
+        await CautionDeposit.deleteMany({ targetType: { $regex: /^coach$/i } });
+
         const registrations = await Registration.find({});
         for (const reg of registrations) {
             // Sync Team Deposit
@@ -1936,52 +2305,6 @@ const syncExistingCautionDeposits = async () => {
                 if (!reg.cautionDeposit.paidByName && reg.cautionDeposit.paidBy?.name) {
                     reg.cautionDeposit.paidByName = reg.cautionDeposit.paidBy.name;
                     reg.cautionDeposit.depositId = cautionDoc._id;
-                    await reg.save();
-                }
-            }
-
-            // Sync Coach Deposits
-            if (reg.coaches && Array.isArray(reg.coaches)) {
-                let modified = false;
-                for (const coach of reg.coaches) {
-                    if (coach.cautionDeposit && coach.cautionDeposit.paid) {
-                        const coachCautionDoc = await CautionDeposit.findOneAndUpdate(
-                            {
-                                registrationId: reg._id,
-                                targetType: 'Coach',
-                                coachId: coach._id.toString()
-                            },
-                            {
-                                $set: {
-                                    registrationId: reg._id,
-                                    universityName: reg.universityName,
-                                    targetType: 'Coach',
-                                    coachId: coach._id.toString(),
-                                    paid: coach.cautionDeposit.paid,
-                                    amount: coach.cautionDeposit.amount || 2000,
-                                    paidBy: coach.cautionDeposit.paidBy || {},
-                                    paymentMode: coach.cautionDeposit.paymentMode || 'Cash',
-                                    receiptNo: coach.cautionDeposit.receiptNo || '',
-                                    paidAt: coach.cautionDeposit.paidAt || reg.updatedAt,
-                                    collectedBy: coach.cautionDeposit.collectedBy || 'Hostel Admin',
-                                    notes: coach.cautionDeposit.notes || '',
-                                    refundStatus: coach.cautionDeposit.refundStatus || 'Refund Pending',
-                                    refundedAt: coach.cautionDeposit.refundedAt || null,
-                                    refundedAmount: coach.cautionDeposit.refundedAmount || 0
-                                }
-                            },
-                            { upsert: true, returnDocument: 'after' }
-                        );
-
-                        if (!coach.cautionDeposit.paidByName && coach.cautionDeposit.paidBy?.name) {
-                            coach.cautionDeposit.paidByName = coach.cautionDeposit.paidBy.name;
-                            coach.cautionDeposit.depositId = coachCautionDoc._id;
-                            modified = true;
-                        }
-                    }
-                }
-                if (modified) {
-                    reg.markModified('coaches');
                     await reg.save();
                 }
             }
