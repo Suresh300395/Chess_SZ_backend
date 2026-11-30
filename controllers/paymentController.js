@@ -50,6 +50,7 @@ const computeServerMealSummary = (rawPlayers = [], commonPlayerDetails = {}) => 
             actualAmount += priced.totalAmount;
             playersSummary.push({
                 playerName: String(p.playerName || '').trim(),
+                aiuId: String(p.aiuId || '').trim(),
                 mobileNo: String(p.mobileNo || '').trim(),
                 actualAmount: priced.totalAmount,
                 mealDaysCount: (priced.mealPlan || []).length
@@ -90,6 +91,16 @@ exports.createOrder = async (req, res) => {
         const amountPaise = Math.round(chargedAmount * 100);
         const receipt = `meal_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 
+        const playerNamesNote = playersSummary
+            .map(p => p.playerName)
+            .filter(Boolean)
+            .join(', ')
+            .slice(0, 250);
+        const aiuIdsNote = playersSummary
+            .map(p => p.aiuId || 'N/A')
+            .join(', ')
+            .slice(0, 250);
+
         const rpResponse = await fetch('https://api.razorpay.com/v1/orders', {
             method: 'POST',
             headers: {
@@ -102,6 +113,8 @@ exports.createOrder = async (req, res) => {
                 receipt,
                 notes: {
                     universityName: String(universityName || '').slice(0, 100),
+                    playerName: playerNamesNote,
+                    aiuId: aiuIdsNote,
                     actualAmount: String(actualAmount),
                     chargedAmount: String(chargedAmount),
                     testingMode: String(isTestingMode)
