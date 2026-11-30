@@ -584,15 +584,15 @@ router.post('/', registrationLimiter, async (req, res) => {
                 for (const field of fillableFields) {
                     const currentVal = String(dbPlayer[field] || '').trim();
                     const incomingVal = String(sub[field] || '').trim();
-                    // Players saved without a mobile number may carry legacy default foodWilling ('No') or accommodation ('Yes');
-                    // allow setting them when their mobile/meal/accommodation selection is completed later.
+                    // Players saved without a mobile number or incomplete registration may carry legacy defaults;
+                    // allow setting foodWilling and accommodation when their details/payment are completed later.
                     const allowFoodOverwrite =
                         field === 'foodWilling' &&
-                        hadNoMobile &&
+                        (hadNoMobile || (!wasEligibleBefore && !dbPlayer.mealPaymentStatus)) &&
                         (incomingVal === 'Yes' || incomingVal === 'No');
                     const allowAccommodationOverwrite =
                         field === 'accommodation' &&
-                        hadNoMobile &&
+                        (hadNoMobile || (!wasEligibleBefore && !dbPlayer.mealPaymentStatus)) &&
                         (incomingVal === 'Yes' || incomingVal === 'No');
                     if ((!currentVal || allowFoodOverwrite || allowAccommodationOverwrite) && incomingVal) {
                         patch[field] = field === 'mobileNo' || field === 'playerName' || field === 'fideId' || field === 'aiuId'
@@ -961,10 +961,13 @@ router.post('/', registrationLimiter, async (req, res) => {
 
             await syncSavedPlayersWithMappings(updatedRegistration);
 
+            let autoAllottedRoomsCount = 0;
             try {
-                await autoAllotPlayersFromPlans(updatedRegistration, isPlayerEligibleForLogin);
+                autoAllottedRoomsCount = await autoAllotPlayersFromPlans(updatedRegistration, isPlayerEligibleForLogin, {
+                    masterUniversityId
+                });
             } catch (allotErr) {
-                console.error('Note: Room allotment plan sync (Case A):', allotErr.message);
+                console.error('Note: Room allotment plan sync (Case A):', allotErr);
             }
 
             try {
@@ -982,6 +985,7 @@ router.post('/', registrationLimiter, async (req, res) => {
                     newPlayersAdded: playersToPush.length,
                     newCoachesAdded: coachesToPush.length,
                     accountsCreated,
+                    autoAllottedRoomsCount,
                     createdCredentials,
                     sampleCredentials: createdCredentials[0] || null,
                     isExistingUniversity: true
@@ -1331,10 +1335,13 @@ router.post('/', registrationLimiter, async (req, res) => {
 
         await syncSavedPlayersWithMappings(savedRegistration);
 
+        let autoAllottedRoomsCount = 0;
         try {
-            await autoAllotPlayersFromPlans(savedRegistration, isPlayerEligibleForLogin);
+            autoAllottedRoomsCount = await autoAllotPlayersFromPlans(savedRegistration, isPlayerEligibleForLogin, {
+                masterUniversityId: masterUniversity?._id || masterUniversityId
+            });
         } catch (allotErr) {
-            console.error('Note: Room allotment plan sync (Case C):', allotErr.message);
+            console.error('Note: Room allotment plan sync (Case C):', allotErr);
         }
 
         // Emit event for real-time update
@@ -1352,6 +1359,7 @@ router.post('/', registrationLimiter, async (req, res) => {
                 totalPlayers: savedRegistration.players?.length || 0,
                 totalCoaches: savedRegistration.coaches?.length || 0,
                 accountsCreated,
+                autoAllottedRoomsCount,
                 createdCredentials,
                 sampleCredentials: createdCredentials[0] || null,
                 isExistingUniversity: false

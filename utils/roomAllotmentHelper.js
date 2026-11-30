@@ -1,7 +1,9 @@
+const mongoose = require('mongoose');
 const HostelBlock = require('../models/HostelBlock');
 const RoomAllotmentPlan = require('../models/RoomAllotmentPlan');
 const Registration = require('../models/Registration');
 const University = require('../models/University');
+const PlayerMapping = require('../models/PlayerMapping');
 
 const cleanCellText = (val) => {
     if (val === undefined || val === null) return '';
@@ -48,7 +50,7 @@ const makeRoomKey = (building, floor, roomNumber) =>
  * Automatically assigns eligible unallotted players of a Registration document
  * into any saved RoomAllotmentPlan entries for that university.
  */
-const autoAllotPlayersFromPlans = async (regDoc, isPlayerEligibleFn) => {
+const autoAllotPlayersFromPlans = async (regDoc, isPlayerEligibleFn, options = {}) => {
     if (!regDoc || !regDoc.universityName || !Array.isArray(regDoc.players) || regDoc.players.length === 0) {
         return 0;
     }
@@ -57,27 +59,109 @@ const autoAllotPlayersFromPlans = async (regDoc, isPlayerEligibleFn) => {
     const compactUni = normalizeUniCompact(regDoc.universityName);
     if (!normUni) return 0;
 
-    const plans = await RoomAllotmentPlan.find({
-        $or: [
-            { normalizedUniversityName: normUni },
-            { registrationId: regDoc._id }
-        ]
-    }).sort({ createdAt: 1, roomNumber: 1 }).lean();
+    // Collect all candidate normalized names / IDs for robust RoomAllotmentPlan matching
+    const candidateNormNames = new Set([normUni]);
+    const candidateCompactNames = new Set(compactUni ? [compactUni] : []);
+    const candidateUniIds = new Set();
+    if (options.masterUniversityId) {
+        candidateUniIds.add(String(options.masterUniversityId));
+    }
 
-    // Fallback check using compact name if no exact loose match
+    try {
+        const [masterUnis, linkedMappings] = await Promise.all([
+            University.find({
+                $or: [
+                    ...(options.masterUniversityId ? [{ _id: options.masterUniversityId }] : []),
+                    { normalizedName: normUni }
+                ]
+            }).lean(),
+            PlayerMapping.find({ registrationId: regDoc._id }).select('universityId normalizedUniversityName universityName').lean()
+        ]);
+
+        for (const u of (masterUnis || [])) {
+            if (u._id) candidateUniIds.add(String(u._id));
+            if (u.normalizedName) candidateNormNames.add(u.normalizedName);
+            if (u.name) {
+                candidateNormNames.add(normalizeUniLoose(u.name));
+                candidateCompactNames.add(normalizeUniCompact(u.name));
+            }
+            if (Array.isArray(u.normalizedAliases)) {
+                u.normalizedAliases.forEach(a => {
+                    if (a) {
+                        candidateNormNames.add(a);
+                        candidateCompactNames.add(a.replace(/\s+/g, ''));
+                    }
+                });
+            }
+            if (Array.isArray(u.aliases)) {
+                u.aliases.forEach(a => {
+                    if (a) {
+                        candidateNormNames.add(normalizeUniLoose(a));
+                        candidateCompactNames.add(normalizeUniCompact(a));
+                    }
+                });
+            }
+        }
+
+        for (const m of (linkedMappings || [])) {
+            if (m.universityId) candidateUniIds.add(String(m.universityId));
+            if (m.normalizedUniversityName) {
+                candidateNormNames.add(m.normalizedUniversityName);
+                candidateCompactNames.add(m.normalizedUniversityName.replace(/\s+/g, ''));
+            }
+            if (m.universityName) {
+                candidateNormNames.add(normalizeUniLoose(m.universityName));
+                candidateCompactNames.add(normalizeUniCompact(m.universityName));
+            }
+        }
+    } catch (_) {
+        // Optional lookup fallback when mocks omit University/PlayerMapping
+    }
+
+    const orFilters = [
+        { normalizedUniversityName: { $in: Array.from(candidateNormNames) } },
+        { registrationId: regDoc._id }
+    ];
+    if (candidateUniIds.size > 0) {
+        orFilters.push({ universityId: { $in: Array.from(candidateUniIds) } });
+    }
+
+    const plans = await RoomAllotmentPlan.find({ $or: orFilters }).sort({ createdAt: 1, roomNumber: 1 }).lean();
+
+    // Fallback check using compact name if no exact loose/ID match
     let matchedPlans = plans;
-    if (matchedPlans.length === 0 && compactUni) {
+    if (matchedPlans.length === 0 && candidateCompactNames.size > 0) {
         const allPlans = await RoomAllotmentPlan.find({}).sort({ createdAt: 1, roomNumber: 1 }).lean();
-        matchedPlans = allPlans.filter(p => normalizeUniCompact(p.universityName) === compactUni);
+        matchedPlans = allPlans.filter(p =>
+            candidateCompactNames.has(normalizeUniCompact(p.universityName)) ||
+            candidateCompactNames.has(String(p.normalizedUniversityName || '').replace(/\s+/g, ''))
+        );
     }
 
     if (matchedPlans.length === 0) return 0;
 
-    const candidates = regDoc.players.filter(p =>
-        !p.roomAllocation?.roomNumber &&
-        p.accommodation === 'Yes' &&
-        (typeof isPlayerEligibleFn === 'function' ? isPlayerEligibleFn(p) : Boolean(p.mobileNo))
-    );
+    // Keep RoomAllotmentPlan linked to registrationId for future reference
+    const unlinkedPlanIds = matchedPlans
+        .filter(p => p._id && (!p.registrationId || String(p.registrationId) !== String(regDoc._id)))
+        .map(p => p._id);
+    if (unlinkedPlanIds.length > 0 && typeof RoomAllotmentPlan.updateMany === 'function') {
+        try {
+            await RoomAllotmentPlan.updateMany(
+                { _id: { $in: unlinkedPlanIds } },
+                { $set: { registrationId: regDoc._id } }
+            );
+        } catch (_) {}
+    }
+
+    const candidates = regDoc.players.filter(p => {
+        const plain = p && typeof p.toObject === 'function' ? p.toObject() : p;
+        return (
+            plain &&
+            !plain.roomAllocation?.roomNumber &&
+            plain.accommodation === 'Yes' &&
+            (typeof isPlayerEligibleFn === 'function' ? isPlayerEligibleFn(plain) : Boolean(plain.mobileNo))
+        );
+    });
     if (candidates.length === 0) return 0;
 
     // Build current live occupancy across all registrations
@@ -110,6 +194,7 @@ const autoAllotPlayersFromPlans = async (regDoc, isPlayerEligibleFn) => {
 
     let allottedCount = 0;
     const now = new Date();
+    const pendingUpdates = [];
 
     for (const player of candidates) {
         for (const plan of matchedPlans) {
@@ -131,12 +216,14 @@ const autoAllotPlayersFromPlans = async (regDoc, isPlayerEligibleFn) => {
             const uniUsed = occ.byUni.get(uniKey) || 0;
             if (Number(plan.allotCount) > 0 && uniUsed >= Number(plan.allotCount)) continue;
 
-            player.roomAllocation = {
+            const allocationData = {
                 building: plan.blockName,
                 floor: plan.floor,
                 roomNumber: plan.roomNumber,
                 allocatedAt: now
             };
+            player.roomAllocation = allocationData;
+            pendingUpdates.push({ playerId: player._id, allocationData });
             occ.total += 1;
             occ.byUni.set(uniKey, uniUsed + 1);
             allottedCount += 1;
@@ -145,8 +232,17 @@ const autoAllotPlayersFromPlans = async (regDoc, isPlayerEligibleFn) => {
     }
 
     if (allottedCount > 0) {
-        regDoc.markModified('players');
-        await regDoc.save();
+        if (mongoose.connection.readyState === 1 && typeof Registration.updateOne === 'function') {
+            for (const item of pendingUpdates) {
+                await Registration.updateOne(
+                    { _id: regDoc._id, 'players._id': item.playerId },
+                    { $set: { 'players.$.roomAllocation': item.allocationData } }
+                );
+            }
+        } else if (typeof regDoc.save === 'function') {
+            regDoc.markModified('players');
+            await regDoc.save();
+        }
     }
 
     return allottedCount;

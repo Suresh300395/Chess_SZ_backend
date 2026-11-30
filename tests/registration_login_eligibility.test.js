@@ -8,6 +8,8 @@ const University = require('../models/University');
 const User = require('../models/User');
 const PlayerMapping = require('../models/PlayerMapping');
 const RoomAllotmentPlan = require('../models/RoomAllotmentPlan');
+const HostelBlock = require('../models/HostelBlock');
+const Payment = require('../models/Payment');
 
 // Stub startup background sync before requiring registration router
 CautionDeposit.deleteMany = async () => ({ deletedCount: 0 });
@@ -59,8 +61,13 @@ describe('Registration Login Eligibility & Empty Submission Guard', () => {
             status: 'ACTIVE'
         });
         University.findByIdAndUpdate = async () => ({});
-        PlayerMapping.find = async () => [];
+        University.find = () => ({ lean: async () => [] });
+        PlayerMapping.find = (q) => {
+            if (q && q.registrationId) return { select: () => ({ lean: async () => [] }) };
+            return Promise.resolve([]);
+        };
         RoomAllotmentPlan.find = () => ({ sort: () => ({ lean: async () => [] }) });
+        HostelBlock.find = () => ({ lean: async () => [] });
 
         Registration.findOne = async () => null;
         Registration.findById = async () => null;
@@ -241,6 +248,98 @@ describe('Registration Login Eligibility & Empty Submission Guard', () => {
             assert.equal(res.getBody().summary.accountsCreated, 1);
             assert.equal(res.getBody().summary.createdCredentials.length, 1);
             assert.equal(res.getBody().summary.createdCredentials[0].mobile, '9876543210');
+        });
+
+        test('Allots rooms to ALL 2+ players when paying online together at registration', async () => {
+            createdUsers = [];
+            savedRegistrations = [];
+
+            const uniId = new mongoose.Types.ObjectId();
+            University.findOne = async () => ({
+                _id: uniId,
+                name: 'Aditya University',
+                status: 'ACTIVE'
+            });
+
+            // 1 day meal: 50 + 100 + 100 = 250 per player => 500 total for 2 players
+            Payment.findOne = async () => ({
+                orderId: 'order_multi_123',
+                paymentId: 'pay_multi_123',
+                status: 'PAID',
+                signatureVerified: true,
+                actualAmount: 500,
+                paidAt: new Date(),
+                registrationId: null,
+                save: async function () { return this; }
+            });
+
+            const planDocs = [
+                {
+                    _id: new mongoose.Types.ObjectId(),
+                    universityId: uniId,
+                    universityName: 'Aditya University',
+                    normalizedUniversityName: 'adityauniversity',
+                    category: 'Boys Hostel',
+                    blockName: 'Block-F',
+                    floor: 'First floor',
+                    roomNumber: '109',
+                    allotCount: 3,
+                    roomCapacity: 3
+                }
+            ];
+            RoomAllotmentPlan.find = () => ({ sort: () => ({ lean: async () => planDocs }) });
+            RoomAllotmentPlan.updateMany = async () => ({ modifiedCount: 1 });
+            Registration.find = () => ({ lean: async () => savedRegistrations });
+
+            const mealPlan = [{ date: '2027-01-10', breakfast: true, lunch: true, dinner: true }];
+            const req = {
+                body: {
+                    masterUniversityId: uniId.toString(),
+                    teamDetails: { universityName: 'Aditya University' },
+                    commonPlayerDetails: {
+                        transportMode: 'Bus',
+                        arrivalDate: '2027-01-10',
+                        arrivalTime: '09:00',
+                        departureDate: '2027-01-10',
+                        accommodation: 'Yes'
+                    },
+                    onlinePayment: {
+                        orderId: 'order_multi_123',
+                        paymentId: 'pay_multi_123'
+                    },
+                    players: [
+                        {
+                            playerName: 'Paid Player One',
+                            mobileNo: '9876543210',
+                            gender: 'Male',
+                            dob: '2001-01-01',
+                            foodWilling: 'Yes',
+                            mealPlan,
+                            mealPaymentMode: 'Online'
+                        },
+                        {
+                            playerName: 'Paid Player Two',
+                            mobileNo: '9876543211',
+                            gender: 'Male',
+                            dob: '2001-02-02',
+                            foodWilling: 'Yes',
+                            mealPlan,
+                            mealPaymentMode: 'Online'
+                        }
+                    ],
+                    coaches: []
+                }
+            };
+
+            const res = createMockRes();
+            await postHandler(req, res);
+
+            assert.equal(res.getStatus(), 201);
+            const body = res.getBody();
+            assert.equal(body.summary.accountsCreated, 2);
+            assert.equal(body.summary.autoAllottedRoomsCount, 2);
+            assert.equal(body.data.players[0].roomAllocation.roomNumber, '109');
+            assert.equal(body.data.players[1].roomAllocation.roomNumber, '109');
         });
     });
 });
