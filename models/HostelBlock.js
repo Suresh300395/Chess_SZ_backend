@@ -46,6 +46,11 @@ const hostelBlockSchema = new mongoose.Schema({
         type: Number,
         default: 4
     },
+    roomCapacities: {
+        type: Map,
+        of: Number,
+        default: {}
+    },
     floors: [floorSchema]
 }, { timestamps: true });
 

@@ -26,7 +26,7 @@ const playerSchema = new mongoose.Schema({
     arrivalTime: { type: String, default: '' },
     departureDate: { type: String, default: '' },
     departureTime: { type: String, default: '' },
-    accommodation: { type: String, default: 'Yes' },
+    accommodation: { type: String, default: '' },
     roomAllocation: {
         building: { type: String },
         floor: { type: String },
@@ -68,8 +68,8 @@ const coachSchema = new mongoose.Schema({
     mobileNo: { type: String, default: '' },
     mailId: { type: String, default: '' },
     gender: { type: String, default: '' },
-    foodType: { type: String, default: 'Veg' },
-    accommodation: { type: String, default: 'Yes' },
+    foodType: { type: String, default: '' },
+    accommodation: { type: String, default: '' },
     roomAllocation: {
         building: { type: String },
         floor: { type: String },

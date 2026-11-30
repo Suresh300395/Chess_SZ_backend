@@ -14,6 +14,7 @@ const { verifyToken, requireAdmin } = require('../Modules/authMiddleware');
 const cryptoUtils = require('../utils/cryptoUtils');
 const smsController = require('../controllers/smsController');
 const { MEAL_PRICES, calculateMealPlanPricing } = require('../config/mealConfig');
+const { getEffectiveRoomCapacity, autoAllotPlayersFromPlans } = require('../utils/roomAllotmentHelper');
 
 const registrationLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -74,12 +75,67 @@ const mergeCommonPlayerDetails = (player, commonDetails) => {
         arrivalTime: player.arrivalTime || commonDetails.arrivalTime || '',
         departureDate: player.departureDate ?? commonDetails.departureDate ?? '',
         departureTime: player.departureTime ?? commonDetails.departureTime ?? '',
-        accommodation: player.accommodation || commonDetails.accommodation || 'Yes'
+        accommodation: player.accommodation || commonDetails.accommodation || ''
     };
 };
 
 const sanitizeMealPlan = (mealPlan, foodWilling, arrivalDate = '', departureDate = '') => {
     return calculateMealPlanPricing(mealPlan, foodWilling, arrivalDate, departureDate);
+};
+
+const hasTravelDetails = (obj) => {
+    if (!obj || typeof obj !== 'object') return false;
+    const mode = String(obj.transportMode || '').trim();
+    if (!mode) return false;
+    if ((mode === 'Train' || mode === 'Flight') && !String(obj.transportNumber || '').trim()) {
+        return false;
+    }
+    if (!String(obj.arrivalDate || '').trim()) return false;
+    if (!String(obj.arrivalTime || '').trim()) return false;
+    if (!String(obj.departureDate || '').trim()) return false;
+    return true;
+};
+
+const isPlayerEligibleForLogin = (player) => {
+    if (!player || typeof player !== 'object') return false;
+    const cleanMobile = String(player.mobileNo || '').trim();
+    if (!/^[6-9]\d{9}$/.test(cleanMobile)) return false;
+    if (player.foodWilling !== 'Yes' && player.foodWilling !== 'No') return false;
+    if (player.accommodation !== 'Yes' && player.accommodation !== 'No') return false;
+    return hasTravelDetails(player);
+};
+
+const isCoachEligibleForLogin = (coach, commonDetails, teamPlayers = []) => {
+    if (!coach || typeof coach !== 'object') return false;
+    const cleanMobile = String(coach.mobileNo || '').trim();
+    if (!/^[6-9]\d{9}$/.test(cleanMobile)) return false;
+    const hasFood = ['Veg', 'Non-Veg'].includes(coach.foodType) || ['Yes', 'No'].includes(coach.foodWilling);
+    if (!hasFood) return false;
+    if (coach.accommodation !== 'Yes' && coach.accommodation !== 'No') return false;
+    return hasTravelDetails(commonDetails) || (Array.isArray(teamPlayers) && teamPlayers.some(hasTravelDetails));
+};
+
+const hasMeaningfulPlayerFields = (player) => {
+    if (!player || typeof player !== 'object') return false;
+    return Boolean(
+        String(player.playerName || '').trim() ||
+        String(player.fideId || '').trim() ||
+        String(player.aiuId || '').trim() ||
+        String(player.mobileNo || '').trim() ||
+        String(player.dob || '').trim() ||
+        player.foodWilling === 'Yes' ||
+        player.foodWilling === 'No'
+    );
+};
+
+const hasMeaningfulCoachFields = (coach) => {
+    if (!coach || typeof coach !== 'object') return false;
+    return Boolean(
+        String(coach.name || '').trim() ||
+        String(coach.mobileNo || '').trim() ||
+        String(coach.mailId || '').trim() ||
+        String(coach.foodType || '').trim()
+    );
 };
 
 /**
@@ -478,7 +534,7 @@ router.post('/', registrationLimiter, async (req, res) => {
                             });
                         }
                         submittedExistingPlayers.push(p);
-                    } else {
+                    } else if (hasMeaningfulPlayerFields(p)) {
                         genuinelyNewPlayers.push(p);
                     }
                 }
@@ -498,7 +554,7 @@ router.post('/', registrationLimiter, async (req, res) => {
                             });
                         }
                         submittedExistingCoaches.push(c);
-                    } else {
+                    } else if (hasMeaningfulCoachFields(c)) {
                         genuinelyNewCoaches.push(c);
                     }
                 }
@@ -516,6 +572,7 @@ router.post('/', registrationLimiter, async (req, res) => {
                 const subMobile = String(sub.mobileNo || '').trim();
                 const hadNoMobile = !String(dbPlayer.mobileNo || '').trim();
                 const newlyFilledMobile = hadNoMobile && Boolean(subMobile);
+                const wasEligibleBefore = isPlayerEligibleForLogin(dbPlayer);
                 const fillableFields = [
                     'playerName', 'fideId', 'aiuId', 'mobileNo', 'gender', 'dob',
                     'foodWilling', 'transportMode', 'transportNumber', 'arrivalDate',
@@ -527,13 +584,17 @@ router.post('/', registrationLimiter, async (req, res) => {
                 for (const field of fillableFields) {
                     const currentVal = String(dbPlayer[field] || '').trim();
                     const incomingVal = String(sub[field] || '').trim();
-                    // Players saved without a mobile number may carry a legacy default foodWilling ('No');
-                    // allow setting foodWilling when their mobile/meal selection is completed later.
+                    // Players saved without a mobile number may carry legacy default foodWilling ('No') or accommodation ('Yes');
+                    // allow setting them when their mobile/meal/accommodation selection is completed later.
                     const allowFoodOverwrite =
                         field === 'foodWilling' &&
                         hadNoMobile &&
                         (incomingVal === 'Yes' || incomingVal === 'No');
-                    if ((!currentVal || allowFoodOverwrite) && incomingVal) {
+                    const allowAccommodationOverwrite =
+                        field === 'accommodation' &&
+                        hadNoMobile &&
+                        (incomingVal === 'Yes' || incomingVal === 'No');
+                    if ((!currentVal || allowFoodOverwrite || allowAccommodationOverwrite) && incomingVal) {
                         patch[field] = field === 'mobileNo' || field === 'playerName' || field === 'fideId' || field === 'aiuId'
                             ? incomingVal
                             : sub[field];
@@ -575,7 +636,7 @@ router.post('/', registrationLimiter, async (req, res) => {
                     if (errMsg) {
                         return res.status(400).json({ error: errMsg });
                     }
-                    existingPlayerUpdates.push({ dbPlayer, patch, newlyFilledMobile });
+                    existingPlayerUpdates.push({ dbPlayer, patch, newlyFilledMobile, wasEligibleBefore });
                 }
             }
 
@@ -758,7 +819,7 @@ router.post('/', registrationLimiter, async (req, res) => {
                     arrivalTime: p.arrivalTime || '',
                     departureDate: p.departureDate || '',
                     departureTime: p.departureTime || '',
-                    accommodation: p.accommodation || 'Yes',
+                    accommodation: p.accommodation || '',
                     photo: p.photo || ''
                 };
             });
@@ -770,8 +831,8 @@ router.post('/', registrationLimiter, async (req, res) => {
                 mobileNo: (c.mobileNo || '').trim(),
                 mailId: (c.mailId || '').trim().toLowerCase(),
                 gender: c.gender || '',
-                foodType: c.foodType || 'Veg',
-                accommodation: c.accommodation || 'Yes',
+                foodType: c.foodType || '',
+                accommodation: c.accommodation || '',
                 photo: c.photo || ''
             }));
 
@@ -822,11 +883,11 @@ router.post('/', registrationLimiter, async (req, res) => {
                 existingUniversity.universityEmail = incomingUniEmail;
                 existingUniversity.address = incomingUniEmail;
             }
-            const newlyMobileFilledPlayers = [];
+            const newlyEligiblePlayers = [];
             for (const item of existingPlayerUpdates) {
                 Object.assign(item.dbPlayer, item.patch);
-                if (item.newlyFilledMobile) {
-                    newlyMobileFilledPlayers.push(item.dbPlayer);
+                if (!item.wasEligibleBefore && isPlayerEligibleForLogin(item.dbPlayer)) {
+                    newlyEligiblePlayers.push(item.dbPlayer);
                 }
             }
             if (playersToPush.length > 0) existingUniversity.players.push(...playersToPush);
@@ -838,7 +899,7 @@ router.post('/', registrationLimiter, async (req, res) => {
                 await verifiedOnlinePaymentCaseA.save();
             }
 
-            // Create accounts ONLY for participants that provided a mobile number (with rollback on failure)
+            // Create accounts ONLY for participants who filled Mobile Number, Food (Yes/No), Travel, and Accommodation
             const createdUserIds = [];
             const pushedPlayerIds = playersToPush.map(p => p._id);
             const pushedCoachIds = coachesToPush.map(c => c._id);
@@ -846,7 +907,11 @@ router.post('/', registrationLimiter, async (req, res) => {
             const createdCredentials = [];
 
             try {
-                for (const p of [...newlyMobileFilledPlayers, ...playersToPush]) {
+                const eligiblePlayersCaseA = [
+                    ...newlyEligiblePlayers,
+                    ...playersToPush.filter(isPlayerEligibleForLogin)
+                ];
+                for (const p of eligiblePlayersCaseA) {
                     const created = await createOrLinkParticipantAccount({
                         mobile: p.mobileNo,
                         name: p.playerName,
@@ -861,7 +926,10 @@ router.post('/', registrationLimiter, async (req, res) => {
                     if (created) accountsCreated++;
                 }
 
-                for (const c of coachesToPush) {
+                const eligibleCoachesCaseA = coachesToPush.filter(c =>
+                    isCoachEligibleForLogin(c, commonPlayerDetails, updatedRegistration.players)
+                );
+                for (const c of eligibleCoachesCaseA) {
                     const created = await createOrLinkParticipantAccount({
                         mobile: c.mobileNo,
                         name: c.name,
@@ -892,6 +960,12 @@ router.post('/', registrationLimiter, async (req, res) => {
             }
 
             await syncSavedPlayersWithMappings(updatedRegistration);
+
+            try {
+                await autoAllotPlayersFromPlans(updatedRegistration, isPlayerEligibleForLogin);
+            } catch (allotErr) {
+                console.error('Note: Room allotment plan sync (Case A):', allotErr.message);
+            }
 
             try {
                 require('../socket').getIO().emit('dataUpdated');
@@ -1086,7 +1160,10 @@ router.post('/', registrationLimiter, async (req, res) => {
             }
         }
 
-        const mappedNewPlayers = (players || []).map(p => {
+        const nonEmptyPlayers = Array.isArray(players) ? players.filter(hasMeaningfulPlayerFields) : [];
+        const nonEmptyCoaches = Array.isArray(coaches) ? coaches.filter(hasMeaningfulCoachFields) : [];
+
+        const mappedNewPlayers = nonEmptyPlayers.map(p => {
             const priced = sanitizeMealPlan(p.mealPlan, p.foodWilling, p.arrivalDate, p.departureDate);
             return {
                 playerName: (p.playerName || '').trim(),
@@ -1108,10 +1185,31 @@ router.post('/', registrationLimiter, async (req, res) => {
                 arrivalTime: p.arrivalTime || '',
                 departureDate: p.departureDate || '',
                 departureTime: p.departureTime || '',
-                accommodation: p.accommodation || 'Yes',
+                accommodation: p.accommodation || '',
                 photo: p.photo || ''
             };
         });
+
+        const mappedNewCoaches = nonEmptyCoaches.map(c => ({
+            role: c.role || 'Coach',
+            name: (c.name || '').trim(),
+            mobileNo: (c.mobileNo || '').trim(),
+            mailId: (c.mailId || '').trim().toLowerCase(),
+            gender: c.gender || '',
+            foodType: c.foodType || '',
+            accommodation: c.accommodation || '',
+            photo: c.photo || ''
+        }));
+
+        const hasAnyLoginEligibleParticipant =
+            mappedNewPlayers.some(isPlayerEligibleForLogin) ||
+            mappedNewCoaches.some(c => isCoachEligibleForLogin(c, commonPlayerDetails, mappedNewPlayers));
+
+        if (!hasAnyLoginEligibleParticipant) {
+            return res.status(400).json({
+                error: 'Please fill Mobile Number, Food (Yes/No), Travel, and Accommodation details for at least one participant before submitting.'
+            });
+        }
 
         const onlineAmountInCaseC = mappedNewPlayers.reduce((sum, p) => (
             sum + (p.mealPaymentMode === 'Online' ? Number(p.mealTotalAmount || 0) : 0)
@@ -1149,16 +1247,7 @@ router.post('/', registrationLimiter, async (req, res) => {
             universityEmail: uniEmailVal,
             address: teamDetails.address ? teamDetails.address.trim() : uniEmailVal,
             players: mappedNewPlayers,
-            coaches: (coaches || []).map(c => ({
-                role: c.role || 'Coach',
-                name: (c.name || '').trim(),
-                mobileNo: (c.mobileNo || '').trim(),
-                mailId: (c.mailId || '').trim().toLowerCase(),
-                gender: c.gender || '',
-                foodType: c.foodType || 'Veg',
-                accommodation: c.accommodation || 'Yes',
-                photo: c.photo || ''
-            }))
+            coaches: mappedNewCoaches
         });
 
         const savedRegistration = await newRegistration.save();
@@ -1172,9 +1261,9 @@ router.post('/', registrationLimiter, async (req, res) => {
         const createdUserIds = [];
 
         try {
-            // 1. Create or link user accounts ONLY for players with a valid mobile number
+            // 1. Create or link user accounts ONLY for players with Mobile Number, Food (Yes/No), Travel, and Accommodation
             if (Array.isArray(savedRegistration.players)) {
-                for (const player of savedRegistration.players) {
+                for (const player of savedRegistration.players.filter(isPlayerEligibleForLogin)) {
                     const created = await createOrLinkParticipantAccount({
                         mobile: player.mobileNo,
                         name: player.playerName,
@@ -1190,9 +1279,11 @@ router.post('/', registrationLimiter, async (req, res) => {
                 }
             }
 
-            // 2. Create or link user accounts ONLY for coaches/managers with a valid mobile number
+            // 2. Create or link user accounts ONLY for coaches/managers with Mobile Number, Food, Travel, and Accommodation
             if (Array.isArray(savedRegistration.coaches)) {
-                for (const coach of savedRegistration.coaches) {
+                for (const coach of savedRegistration.coaches.filter(c =>
+                    isCoachEligibleForLogin(c, commonPlayerDetails, savedRegistration.players)
+                )) {
                     const created = await createOrLinkParticipantAccount({
                         mobile: coach.mobileNo,
                         name: coach.name,
@@ -1239,6 +1330,12 @@ router.post('/', registrationLimiter, async (req, res) => {
         }
 
         await syncSavedPlayersWithMappings(savedRegistration);
+
+        try {
+            await autoAllotPlayersFromPlans(savedRegistration, isPlayerEligibleForLogin);
+        } catch (allotErr) {
+            console.error('Note: Room allotment plan sync (Case C):', allotErr.message);
+        }
 
         // Emit event for real-time update
         try {
@@ -1365,12 +1462,12 @@ router.put('/assign-room', verifyToken, requireAdmin, async (req, res) => {
             return res.status(400).json({ message: eligibilityErr });
         }
 
-        // Verify capacity dynamically from block definition (default 4 per room)
+        // Verify capacity dynamically from block definition (supports per-room capacity or default 4)
         let roomCapacity = 4;
         try {
             const blockObj = await HostelBlock.findOne({ name: building });
-            if (blockObj && blockObj.capacityPerRoom) {
-                roomCapacity = blockObj.capacityPerRoom;
+            if (blockObj) {
+                roomCapacity = getEffectiveRoomCapacity(blockObj, roomNumber);
             }
         } catch (e) {
             console.error('Error fetching block capacity:', e);
@@ -1449,12 +1546,12 @@ router.put('/bulk-assign-room', verifyToken, requireAdmin, async (req, res) => {
             return res.status(400).json({ message: 'Missing required fields or allocations array' });
         }
 
-        // Determine capacity of this block
+        // Determine capacity of this block (supports per-room capacity or default 4)
         let capacity = 4;
         try {
             const blockObj = await HostelBlock.findOne({ name: building });
-            if (blockObj && blockObj.capacityPerRoom) {
-                capacity = blockObj.capacityPerRoom;
+            if (blockObj) {
+                capacity = getEffectiveRoomCapacity(blockObj, roomNumber);
             }
         } catch (e) {
             console.error('Error fetching block capacity:', e);
@@ -2316,5 +2413,13 @@ const syncExistingCautionDeposits = async () => {
 
 // Run auto-sync safely in background
 syncExistingCautionDeposits();
+
+router.eligibilityHelpers = {
+    hasTravelDetails,
+    isPlayerEligibleForLogin,
+    isCoachEligibleForLogin,
+    hasMeaningfulPlayerFields,
+    hasMeaningfulCoachFields
+};
 
 module.exports = router;

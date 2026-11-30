@@ -9,7 +9,9 @@ const {
     updateGuidelines,
     getCategories,
     addCategory,
-    deleteCategory
+    deleteCategory,
+    importBlockAllotments,
+    getRoomAllotmentPlans
 } = require('../controllers/blockController');
 const { verifyToken, requireAdmin } = require('../Modules/authMiddleware');
 
@@ -17,6 +19,10 @@ const { verifyToken, requireAdmin } = require('../Modules/authMiddleware');
 router.get('/categories', getCategories);
 router.post('/categories', verifyToken, requireAdmin, addCategory);
 router.delete('/categories/:id', verifyToken, requireAdmin, deleteCategory);
+
+// Room allotment Excel import & plans
+router.get('/room-plans', verifyToken, requireAdmin, getRoomAllotmentPlans);
+router.post('/import-allotments', verifyToken, requireAdmin, importBlockAllotments);
 
 // Public read routes
 router.get('/guidelines', getGuidelines);
