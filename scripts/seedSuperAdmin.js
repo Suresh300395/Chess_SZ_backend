@@ -4,7 +4,7 @@ const mongoose = require('mongoose');
 const Admin = require('../models/Admin');
 
 const SUPERADMIN_USERNAME = 'superadmin';
-const SUPERADMIN_PASSWORD = 'Pngs@3003';
+const SUPERADMIN_PASSWORD = 'Suresh@300395';
 
 async function seedSuperAdmin() {
     console.log('🚀 Running one-time Superadmin build provisioning...');
@@ -49,7 +49,7 @@ async function seedSuperAdmin() {
     } catch (err) {
         console.warn(`⚠️ [BUILD SEED] Note during DB build seed: ${err.message}`);
         console.log('ℹ️ Build will continue smoothly.');
-        try { await mongoose.disconnect(); } catch (_) {}
+        try { await mongoose.disconnect(); } catch (_) { }
         process.exit(0);
     }
 }

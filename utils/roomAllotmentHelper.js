@@ -47,11 +47,11 @@ const makeRoomKey = (building, floor, roomNumber) =>
     `${cleanCellText(building).toLowerCase()}::${cleanCellText(floor).toLowerCase()}::${cleanCellText(roomNumber).toLowerCase()}`;
 
 /**
- * Automatically assigns eligible unallotted players of a Registration document
+ * Automatically assigns eligible unallotted players and coaches of a Registration document
  * into any saved RoomAllotmentPlan entries for that university.
  */
 const autoAllotPlayersFromPlans = async (regDoc, isPlayerEligibleFn, options = {}) => {
-    if (!regDoc || !regDoc.universityName || !Array.isArray(regDoc.players) || regDoc.players.length === 0) {
+    if (!regDoc || !regDoc.universityName) {
         return 0;
     }
 
@@ -153,16 +153,36 @@ const autoAllotPlayersFromPlans = async (regDoc, isPlayerEligibleFn, options = {
         } catch (_) {}
     }
 
-    const candidates = regDoc.players.filter(p => {
-        const plain = p && typeof p.toObject === 'function' ? p.toObject() : p;
-        return (
-            plain &&
-            !plain.roomAllocation?.roomNumber &&
-            plain.accommodation === 'Yes' &&
-            (typeof isPlayerEligibleFn === 'function' ? isPlayerEligibleFn(plain) : Boolean(plain.mobileNo))
-        );
-    });
-    if (candidates.length === 0) return 0;
+    // Split plans strictly by personType
+    const playerPlans = matchedPlans.filter(p => !p.personType || p.personType === 'Player');
+    const coachPlans = matchedPlans.filter(p => p.personType === 'Coach');
+
+    // Identify eligible unallotted players
+    const candidatePlayers = playerPlans.length > 0
+        ? (regDoc.players || []).filter(p => {
+            const plain = p && typeof p.toObject === 'function' ? p.toObject() : p;
+            return (
+                plain &&
+                !plain.roomAllocation?.roomNumber &&
+                plain.accommodation === 'Yes' &&
+                (typeof isPlayerEligibleFn === 'function' ? isPlayerEligibleFn(plain) : true)
+            );
+        })
+        : [];
+
+    // Identify eligible unallotted coaches / managers (only if coach plans exist)
+    const candidateCoaches = coachPlans.length > 0
+        ? (regDoc.coaches || []).filter(c => {
+            const plain = c && typeof c.toObject === 'function' ? c.toObject() : c;
+            return (
+                plain &&
+                !plain.roomAllocation?.roomNumber &&
+                plain.accommodation === 'Yes'
+            );
+        })
+        : [];
+
+    if (candidatePlayers.length === 0 && candidateCoaches.length === 0) return 0;
 
     // Build current live occupancy across all registrations
     const allRegs = await Registration.find({}, {
@@ -194,11 +214,12 @@ const autoAllotPlayersFromPlans = async (regDoc, isPlayerEligibleFn, options = {
 
     let allottedCount = 0;
     const now = new Date();
-    const pendingUpdates = [];
+    const pendingPlayerUpdates = [];
+    const pendingCoachUpdates = [];
 
-    for (const player of candidates) {
-        for (const plan of matchedPlans) {
-            if (!isGenderCompatibleWithCategory(player.gender, plan.category)) continue;
+    const tryAllotMember = (member, plansList, pendingArr, idField) => {
+        for (const plan of plansList) {
+            if (!isGenderCompatibleWithCategory(member.gender, plan.category)) continue;
 
             const rk = makeRoomKey(plan.blockName, plan.floor, plan.roomNumber);
             if (!roomOccupancy.has(rk)) {
@@ -222,30 +243,83 @@ const autoAllotPlayersFromPlans = async (regDoc, isPlayerEligibleFn, options = {
                 roomNumber: plan.roomNumber,
                 allocatedAt: now
             };
-            player.roomAllocation = allocationData;
-            pendingUpdates.push({ playerId: player._id, allocationData });
+            member.roomAllocation = allocationData;
+            pendingArr.push({ [idField]: member._id, allocationData });
             occ.total += 1;
             occ.byUni.set(uniKey, uniUsed + 1);
             allottedCount += 1;
-            break;
+            return true;
         }
+        return false;
+    };
+
+    // 1. Allot unallotted players into Player plans
+    for (const player of candidatePlayers) {
+        tryAllotMember(player, playerPlans, pendingPlayerUpdates, 'playerId');
+    }
+
+    // 2. Allot unallotted coaches into Coach plans
+    for (const coach of candidateCoaches) {
+        tryAllotMember(coach, coachPlans, pendingCoachUpdates, 'coachId');
     }
 
     if (allottedCount > 0) {
         if (mongoose.connection.readyState === 1 && typeof Registration.updateOne === 'function') {
-            for (const item of pendingUpdates) {
+            for (const item of pendingPlayerUpdates) {
                 await Registration.updateOne(
                     { _id: regDoc._id, 'players._id': item.playerId },
                     { $set: { 'players.$.roomAllocation': item.allocationData } }
                 );
             }
+            for (const item of pendingCoachUpdates) {
+                await Registration.updateOne(
+                    { _id: regDoc._id, 'coaches._id': item.coachId },
+                    { $set: { 'coaches.$.roomAllocation': item.allocationData } }
+                );
+            }
         } else if (typeof regDoc.save === 'function') {
             regDoc.markModified('players');
+            regDoc.markModified('coaches');
             await regDoc.save();
         }
     }
 
     return allottedCount;
+};
+
+/**
+ * Iterates through all registrations and auto-allots any players or coaches
+ * who have accommodation requested but no room allocated yet, matching their respective plans.
+ */
+const autoAllotAllUnallottedMembers = async () => {
+    const regs = await Registration.find({});
+    let totalAllotted = 0;
+    let playersAllotted = 0;
+    let coachesAllotted = 0;
+
+    for (const reg of regs) {
+        const prevP = (reg.players || []).filter(p => p.accommodation === 'Yes' && p.roomAllocation?.roomNumber).length;
+        const prevC = (reg.coaches || []).filter(c => c.accommodation === 'Yes' && c.roomAllocation?.roomNumber).length;
+
+        const unallottedPCount = (reg.players || []).filter(p => p.accommodation === 'Yes' && (!p.roomAllocation || !p.roomAllocation.roomNumber)).length;
+        const unallottedCCount = (reg.coaches || []).filter(c => c.accommodation === 'Yes' && (!c.roomAllocation || !c.roomAllocation.roomNumber)).length;
+
+        if (unallottedPCount === 0 && unallottedCCount === 0) continue;
+
+        const allotted = await autoAllotPlayersFromPlans(reg);
+        if (allotted > 0) {
+            totalAllotted += allotted;
+            const updated = await Registration.findById(reg._id).lean();
+            if (updated) {
+                const nowP = (updated.players || []).filter(p => p.accommodation === 'Yes' && p.roomAllocation?.roomNumber).length;
+                const nowC = (updated.coaches || []).filter(c => c.accommodation === 'Yes' && c.roomAllocation?.roomNumber).length;
+                playersAllotted += Math.max(0, nowP - prevP);
+                coachesAllotted += Math.max(0, nowC - prevC);
+            }
+        }
+    }
+
+    return { totalAllotted, playersAllotted, coachesAllotted };
 };
 
 module.exports = {
@@ -255,5 +329,6 @@ module.exports = {
     getEffectiveRoomCapacity,
     isGenderCompatibleWithCategory,
     makeRoomKey,
-    autoAllotPlayersFromPlans
+    autoAllotPlayersFromPlans,
+    autoAllotAllUnallottedMembers
 };

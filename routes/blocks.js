@@ -11,7 +11,8 @@ const {
     addCategory,
     deleteCategory,
     importBlockAllotments,
-    getRoomAllotmentPlans
+    getRoomAllotmentPlans,
+    syncRoomAllotments
 } = require('../controllers/blockController');
 const { verifyToken, requireAdmin } = require('../Modules/authMiddleware');
 
@@ -23,6 +24,7 @@ router.delete('/categories/:id', verifyToken, requireAdmin, deleteCategory);
 // Room allotment Excel import & plans
 router.get('/room-plans', verifyToken, requireAdmin, getRoomAllotmentPlans);
 router.post('/import-allotments', verifyToken, requireAdmin, importBlockAllotments);
+router.post('/sync-rooms', verifyToken, requireAdmin, syncRoomAllotments);
 
 // Public read routes
 router.get('/guidelines', getGuidelines);

@@ -12,7 +12,8 @@ const {
     normalizeUniCompact,
     getEffectiveRoomCapacity,
     isGenderCompatibleWithCategory,
-    makeRoomKey
+    makeRoomKey,
+    autoAllotAllUnallottedMembers
 } = require('../utils/roomAllotmentHelper');
 
 const emitBlockUpdate = () => {
@@ -472,7 +473,10 @@ exports.importBlockAllotments = async (req, res) => {
         let roomsConfiguredCount = 0;
         let matchedRowsCount = 0;
         let playersAllottedCount = 0;
+        let coachesAllottedCount = 0;
         let plansSavedCount = 0;
+        const reqPersonTypeRaw = cleanCellText(req.body.personType || 'Player').toLowerCase();
+        const defaultPersonType = (reqPersonTypeRaw === 'coach' || reqPersonTypeRaw === 'coaches' || reqPersonTypeRaw === 'manager') ? 'Coach' : 'Player';
         const matchedUniversities = new Set();
         const unmatched = [];
         const errors = [];
@@ -484,6 +488,10 @@ exports.importBlockAllotments = async (req, res) => {
         for (let i = 0; i < rows.length; i++) {
             const raw = rows[i] || {};
             const rowNum = Number(raw.row) || i + 2;
+            const rawPersonType = cleanCellText(raw.personType || raw['Person Type'] || raw['Member Type'] || '').toLowerCase();
+            const rowPersonType = rawPersonType
+                ? ((rawPersonType.includes('coach') || rawPersonType.includes('manager')) ? 'Coach' : 'Player')
+                : defaultPersonType;
             const category = cleanCellText(raw.category || raw.Category || 'Boys Hostel') || 'Boys Hostel';
             const blockName = cleanCellText(raw.blockName || raw['Block Name'] || raw.Block);
             const floor = cleanCellText(raw.floor || raw.Floor || raw['Floor Name']);
@@ -634,6 +642,7 @@ exports.importBlockAllotments = async (req, res) => {
                         roomNumber: roomNo,
                         allotCount,
                         roomCapacity,
+                        personType: rowPersonType,
                         uploadedBy
                     }
                 },
@@ -641,8 +650,8 @@ exports.importBlockAllotments = async (req, res) => {
             );
             plansSavedCount += 1;
 
-            // Immediately fill roomAllocation for eligible unallotted players in Registration
-            if (regDoc && Array.isArray(regDoc.players) && regDoc.players.length > 0) {
+            // Immediately fill roomAllocation for eligible unallotted members matching rowPersonType
+            if (regDoc) {
                 const rk = makeRoomKey(canonicalBlockName, canonicalFloorName, roomNo);
                 if (!roomOccupancy.has(rk)) {
                     roomOccupancy.set(rk, { total: 0, byUni: new Map() });
@@ -651,26 +660,49 @@ exports.importBlockAllotments = async (req, res) => {
                 const uniCompactKey = normalizeUniCompact(regDoc.universityName);
                 const effectiveCap = Math.max(roomCapacity, getEffectiveRoomCapacity(blockDoc, roomNo));
 
-                for (const player of regDoc.players) {
-                    if (occ.total >= effectiveCap) break;
-                    const uniUsed = occ.byUni.get(uniCompactKey) || 0;
-                    if (allotCount > 0 && uniUsed >= allotCount) break;
+                if (rowPersonType === 'Player' && Array.isArray(regDoc.players) && regDoc.players.length > 0) {
+                    for (const player of regDoc.players) {
+                        if (occ.total >= effectiveCap) break;
+                        const uniUsed = occ.byUni.get(uniCompactKey) || 0;
+                        if (allotCount > 0 && uniUsed >= allotCount) break;
 
-                    if (player.roomAllocation?.roomNumber) continue;
-                    if (player.accommodation !== 'Yes') continue;
-                    if (!isEligiblePlayerForRoom(player)) continue;
-                    if (!isGenderCompatibleWithCategory(player.gender, category)) continue;
+                        if (player.roomAllocation?.roomNumber) continue;
+                        if (player.accommodation !== 'Yes') continue;
+                        if (!isEligiblePlayerForRoom(player)) continue;
+                        if (!isGenderCompatibleWithCategory(player.gender, category)) continue;
 
-                    player.roomAllocation = {
-                        building: canonicalBlockName,
-                        floor: canonicalFloorName,
-                        roomNumber: roomNo,
-                        allocatedAt: now
-                    };
-                    occ.total += 1;
-                    occ.byUni.set(uniCompactKey, uniUsed + 1);
-                    playersAllottedCount += 1;
-                    modifiedRegIds.add(String(regDoc._id));
+                        player.roomAllocation = {
+                            building: canonicalBlockName,
+                            floor: canonicalFloorName,
+                            roomNumber: roomNo,
+                            allocatedAt: now
+                        };
+                        occ.total += 1;
+                        occ.byUni.set(uniCompactKey, uniUsed + 1);
+                        playersAllottedCount += 1;
+                        modifiedRegIds.add(String(regDoc._id));
+                    }
+                } else if (rowPersonType === 'Coach' && Array.isArray(regDoc.coaches) && regDoc.coaches.length > 0) {
+                    for (const coach of regDoc.coaches) {
+                        if (occ.total >= effectiveCap) break;
+                        const uniUsed = occ.byUni.get(uniCompactKey) || 0;
+                        if (allotCount > 0 && uniUsed >= allotCount) break;
+
+                        if (coach.roomAllocation?.roomNumber) continue;
+                        if (coach.accommodation !== 'Yes') continue;
+                        if (!isGenderCompatibleWithCategory(coach.gender, category)) continue;
+
+                        coach.roomAllocation = {
+                            building: canonicalBlockName,
+                            floor: canonicalFloorName,
+                            roomNumber: roomNo,
+                            allocatedAt: now
+                        };
+                        occ.total += 1;
+                        occ.byUni.set(uniCompactKey, uniUsed + 1);
+                        coachesAllottedCount += 1;
+                        modifiedRegIds.add(String(regDoc._id));
+                    }
                 }
             }
         }
@@ -689,6 +721,7 @@ exports.importBlockAllotments = async (req, res) => {
             const regDoc = regById.get(regId);
             if (regDoc) {
                 regDoc.markModified('players');
+                regDoc.markModified('coaches');
                 await regDoc.save();
             }
         }
@@ -697,7 +730,7 @@ exports.importBlockAllotments = async (req, res) => {
 
         res.status(200).json({
             success: true,
-            message: `Processed ${rows.length} row(s): ${matchedUniversities.size} matched university(ies), ${playersAllottedCount} player(s) allotted, ${unmatched.length} unmatched row(s).`,
+            message: `Processed ${rows.length} row(s): ${matchedUniversities.size} matched university(ies), ${playersAllottedCount} player(s) & ${coachesAllottedCount} coach(es) allotted, ${unmatched.length} unmatched row(s).`,
             summary: {
                 blocksCreatedCount,
                 blocksUpdatedCount,
@@ -706,6 +739,7 @@ exports.importBlockAllotments = async (req, res) => {
                 matchedUniversitiesCount: matchedUniversities.size,
                 matchedUniversities: Array.from(matchedUniversities),
                 playersAllottedCount,
+                coachesAllottedCount,
                 plansSavedCount,
                 unmatchedCount: unmatched.length,
                 errorCount: errors.length,
@@ -731,7 +765,11 @@ exports.getRoomAllotmentPlans = async (req, res) => {
                 universityName: 1,
                 'players._id': 1,
                 'players.playerName': 1,
-                'players.roomAllocation': 1
+                'players.roomAllocation': 1,
+                'coaches._id': 1,
+                'coaches.name': 1,
+                'coaches.role': 1,
+                'coaches.roomAllocation': 1
             }).lean()
         ]);
 
@@ -743,6 +781,12 @@ exports.getRoomAllotmentPlans = async (req, res) => {
                 const rk = `${makeRoomKey(p.roomAllocation.building, p.roomAllocation.floor, p.roomAllocation.roomNumber)}::${uniKey}`;
                 if (!roomUniPlayersMap.has(rk)) roomUniPlayersMap.set(rk, []);
                 roomUniPlayersMap.get(rk).push(p.playerName || 'Player');
+            }
+            for (const c of (reg.coaches || [])) {
+                if (!c.roomAllocation?.roomNumber || !c.roomAllocation?.building) continue;
+                const rk = `${makeRoomKey(c.roomAllocation.building, c.roomAllocation.floor, c.roomAllocation.roomNumber)}::${uniKey}`;
+                if (!roomUniPlayersMap.has(rk)) roomUniPlayersMap.set(rk, []);
+                roomUniPlayersMap.get(rk).push(`${c.name || 'Coach'} (${c.role || 'Coach'})`);
             }
         }
 
@@ -760,6 +804,29 @@ exports.getRoomAllotmentPlans = async (req, res) => {
     } catch (error) {
         console.error('Error fetching room allotment plans:', error);
         res.status(500).json({ success: false, message: 'Failed to fetch room allotment plans', error: error.message });
+    }
+};
+
+/**
+ * Scans all registrations and auto-allots rooms for unallotted players
+ * who requested accommodation, matching them against saved RoomAllotmentPlans.
+ */
+exports.syncRoomAllotments = async (req, res) => {
+    try {
+        const result = await autoAllotAllUnallottedMembers();
+        emitBlockUpdate();
+
+        return res.status(200).json({
+            success: true,
+            message: `Room sync complete: ${result.totalAllotted} member(s) allotted (${result.playersAllotted} player(s), ${result.coachesAllotted} coach/manager(s)).`,
+            ...result
+        });
+    } catch (err) {
+        console.error('Error during room allotment sync:', err);
+        return res.status(500).json({
+            success: false,
+            message: err.message || 'Failed to sync room allotments'
+        });
     }
 };
 

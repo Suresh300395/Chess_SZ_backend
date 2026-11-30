@@ -52,6 +52,12 @@ const roomAllotmentPlanSchema = new mongoose.Schema({
         type: Number,
         default: 4
     },
+    personType: {
+        type: String,
+        enum: ['Player', 'Coach'],
+        default: 'Player',
+        index: true
+    },
     uploadedBy: {
         type: String,
         default: 'Admin'
