@@ -1,6 +1,7 @@
 const University = require('../models/University');
 const Registration = require('../models/Registration');
 const PlayerMapping = require('../models/PlayerMapping');
+const Payment = require('../models/Payment');
 const xlsx = require('xlsx');
 
 // Safe Socket emission
@@ -302,12 +303,36 @@ exports.searchActiveUniversities = async (req, res) => {
             }
         }
 
+        // Cross-check PAID online Payment records by normalized AIU-ID
+        const normAiuCode = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const paidByAiuId = new Map();
+        const mappedAiuList = mappingDocs.map(mp => mp.aiuId).filter(Boolean);
+        if (mappedAiuList.length > 0 || registeredTeams.length > 0) {
+            const paidDocs = await Payment.find({ status: 'PAID' })
+                .select('orderId paymentId paidAt playersSummary')
+                .lean();
+            for (const pd of paidDocs) {
+                for (const ps of (pd.playersSummary || [])) {
+                    const normId = normAiuCode(ps?.aiuId);
+                    if (normId && !paidByAiuId.has(normId)) {
+                        paidByAiuId.set(normId, {
+                            mobileNo: ps.mobileNo || '',
+                            actualAmount: Number(ps.actualAmount || 0),
+                            orderId: pd.orderId || '',
+                            paymentId: pd.paymentId || '',
+                            paidAt: pd.paidAt || null
+                        });
+                    }
+                }
+            }
+        }
+
         const filterPendingMappedPlayers = (rawMappedList, regDoc) => {
             if (!Array.isArray(rawMappedList) || rawMappedList.length === 0) return [];
             const existingPlayers = regDoc?.players || [];
             const existingIds = new Set(existingPlayers.map(p => String(p._id)));
             const existingAius = new Set(
-                existingPlayers.map(p => String(p.aiuId || '').toUpperCase().replace(/[^A-Z0-9]/g, '')).filter(Boolean)
+                existingPlayers.map(p => normAiuCode(p.aiuId)).filter(Boolean)
             );
             const existingNames = new Set(
                 existingPlayers.map(p => String(p.playerName || '').toLowerCase().replace(/[^a-z0-9]/g, '')).filter(Boolean)
@@ -327,12 +352,24 @@ exports.searchActiveUniversities = async (req, res) => {
                     }
                     return true;
                 })
-                .map(mp => ({
-                    _id: mp._id,
-                    playerName: mp.playerName || '',
-                    aiuId: mp.aiuId || '',
-                    dob: mp.dob || ''
-                }));
+                .map(mp => {
+                    const paidInfo = paidByAiuId.get(mp.normalizedAiuId || normAiuCode(mp.aiuId));
+                    return {
+                        _id: mp._id,
+                        playerName: mp.playerName || '',
+                        aiuId: mp.aiuId || '',
+                        dob: mp.dob || '',
+                        ...(paidInfo ? {
+                            mobileNo: paidInfo.mobileNo || '',
+                            foodWilling: 'Yes',
+                            mealPaymentMode: 'Online',
+                            mealPaymentStatus: 'Paid',
+                            mealTotalAmount: paidInfo.actualAmount || 0,
+                            mealOrderId: paidInfo.orderId || '',
+                            mealPaymentId: paidInfo.paymentId || ''
+                        } : {})
+                    };
+                });
         };
 
         // Combine into unified results

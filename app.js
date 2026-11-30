@@ -16,6 +16,7 @@ const liveBoardRoutes = require('./routes/liveBoard');
 const universityRoutes = require('./routes/universityMaster');
 const playerMappingRoutes = require('./routes/playerMapping');
 const paymentRoutes = require('./routes/payments');
+const { startPaymentSyncCron } = require('./jobs/paymentSyncCron');
 const helmet = require('helmet');
 
 var app = express();
@@ -26,9 +27,13 @@ app.use(helmet({
     crossOriginResourcePolicy: { policy: "cross-origin" },
 }));
 
-connectDB().catch(err => {
-    console.error('Database connection error:', err.message);
-});
+connectDB()
+    .then(() => {
+        startPaymentSyncCron();
+    })
+    .catch(err => {
+        console.error('Database connection error:', err.message);
+    });
 
 // Dynamic & configurable CORS
 const configuredOrigins = [

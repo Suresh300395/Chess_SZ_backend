@@ -15,5 +15,6 @@ const paymentLimiter = rateLimit({
 router.post('/create-order', paymentLimiter, paymentController.createOrder);
 router.post('/verify', paymentLimiter, paymentController.verifyPayment);
 router.get('/all', verifyToken, requireAdmin, paymentController.getAllPayments);
+router.post('/sync', verifyToken, requireAdmin, paymentController.syncPendingPayments);
 
 module.exports = router;

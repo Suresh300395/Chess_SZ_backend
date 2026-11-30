@@ -28,6 +28,7 @@ const paymentSchema = new mongoose.Schema({
     },
     playersSummary: [{
         playerName: { type: String, default: '' },
+        aiuId: { type: String, default: '' },
         mobileNo: { type: String, default: '' },
         actualAmount: { type: Number, default: 0 },
         mealDaysCount: { type: Number, default: 0 }
