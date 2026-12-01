@@ -15,16 +15,10 @@ const getJwtSecret = () => {
 };
 const JWT_EXPIRES = '7d';
 
+const { formatUploadUrl } = require('../utils/urlHelper');
+
 // Helper: Format photo path to full URL for clients if relative
-const formatPhotoUrl = (req, photoPath) => {
-    if (!photoPath) return null;
-    if (photoPath.startsWith('http://') || photoPath.startsWith('https://') || photoPath.startsWith('data:')) {
-        return photoPath;
-    }
-    const host = req.get('host');
-    const protocol = req.protocol;
-    return `${protocol}://${host}${photoPath.startsWith('/') ? '' : '/'}${photoPath}`;
-};
+const formatPhotoUrl = (req, photoPath) => formatUploadUrl(req, photoPath, null);
 
 // Helper: generate JWT token with algorithm restriction
 const generateToken = (user) => {

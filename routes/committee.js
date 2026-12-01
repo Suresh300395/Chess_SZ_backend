@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const Committee = require('../models/Committee');
 const { verifyToken, requireAdmin } = require('../Modules/authMiddleware');
+const { formatUploadUrl } = require('../utils/urlHelper');
 
 const uploadDir = path.join(__dirname, '../public/uploads/committee');
 if (!fs.existsSync(uploadDir)) {
@@ -51,21 +52,13 @@ const deleteImageFile = (photoPath) => {
 };
 
 // Helper: Format photo path to full URL for clients
-const formatPhotoUrl = (req, photoPath) => {
-    if (!photoPath) return '';
-    if (photoPath.startsWith('http://') || photoPath.startsWith('https://') || photoPath.startsWith('data:')) {
-        return photoPath;
-    }
-    const host = req.get('host');
-    const protocol = req.protocol;
-    return `${protocol}://${host}${photoPath.startsWith('/') ? '' : '/'}${photoPath}`;
-};
+const formatPhotoUrl = (req, photoPath) => formatUploadUrl(req, photoPath, '');
 
 // POST route to add a new committee member (Admin only)
 router.post('/', verifyToken, requireAdmin, async (req, res) => {
     try {
         const { memberName, designation, position, email, phone, photo, order } = req.body;
-        
+
         let savedPhoto = '';
         if (photo) {
             savedPhoto = await saveBase64Image(photo);
@@ -82,7 +75,7 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
         });
 
         await newMember.save();
-        
+
         try {
             require('../socket').getIO().emit('committeeUpdated');
         } catch (socketErr) {
@@ -141,6 +134,11 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
             deleteImageFile(existingMember.photo);
             // Save new physical file
             updateData.photo = await saveBase64Image(updateData.photo);
+        } else if (typeof updateData.photo === 'string') {
+            const relMatch = updateData.photo.match(/\/uploads\/committee\/[^\s?#]+/);
+            if (relMatch) {
+                updateData.photo = relMatch[0];
+            }
         }
 
         const updatedMember = await Committee.findByIdAndUpdate(
@@ -148,7 +146,7 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
             updateData,
             { returnDocument: 'after' }
         );
-        
+
         try {
             require('../socket').getIO().emit('committeeUpdated');
         } catch (socketErr) {
@@ -157,7 +155,7 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
 
         const memberObj = updatedMember.toObject();
         memberObj.photo = formatPhotoUrl(req, memberObj.photo);
-        
+
         res.status(200).json({ message: 'Committee member updated successfully', member: memberObj });
     } catch (error) {
         console.error('Error updating committee member:', error);
@@ -174,11 +172,11 @@ router.put('/:id/order', verifyToken, requireAdmin, async (req, res) => {
             { order: Number(order) },
             { returnDocument: 'after' }
         );
-        
+
         if (!updatedMember) {
             return res.status(404).json({ error: 'Member not found' });
         }
-        
+
         try {
             require('../socket').getIO().emit('committeeUpdated');
         } catch (socketErr) {
@@ -187,7 +185,7 @@ router.put('/:id/order', verifyToken, requireAdmin, async (req, res) => {
 
         const memberObj = updatedMember.toObject();
         memberObj.photo = formatPhotoUrl(req, memberObj.photo);
-        
+
         res.status(200).json({ message: 'Order updated successfully', member: memberObj });
     } catch (error) {
         console.error('Error updating member order:', error);
@@ -199,7 +197,7 @@ router.put('/:id/order', verifyToken, requireAdmin, async (req, res) => {
 router.delete('/:id', verifyToken, requireAdmin, async (req, res) => {
     try {
         const member = await Committee.findById(req.params.id);
-        
+
         if (!member) {
             return res.status(404).json({ error: 'Member not found' });
         }
@@ -210,13 +208,13 @@ router.delete('/:id', verifyToken, requireAdmin, async (req, res) => {
         }
 
         await Committee.findByIdAndDelete(req.params.id);
-        
+
         try {
             require('../socket').getIO().emit('committeeUpdated');
         } catch (socketErr) {
             console.error('Socket error:', socketErr);
         }
-        
+
         res.status(200).json({ message: 'Member and photo file deleted successfully' });
     } catch (error) {
         console.error('Error deleting member:', error);

@@ -20,6 +20,7 @@ const { startPaymentSyncCron } = require('./jobs/paymentSyncCron');
 const helmet = require('helmet');
 
 var app = express();
+app.set('trust proxy', 1);
 app.disable('x-powered-by');
 
 // Security headers with Helmet
@@ -97,6 +98,7 @@ app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: false }));
 app.use(cookieParser());
 app.use(express.static(path.join(__dirname, 'public')));
+app.use('/backend', express.static(path.join(__dirname, 'public')));
 
 // Routes
 app.use('/api/auth', authRoutes);

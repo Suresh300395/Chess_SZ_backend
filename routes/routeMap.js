@@ -4,17 +4,10 @@ const fs = require('fs');
 const path = require('path');
 const RouteMap = require('../models/RouteMap');
 const { verifyToken, requireSuperAdmin } = require('../Modules/authMiddleware');
+const { formatUploadUrl } = require('../utils/urlHelper');
 
 // Helper to format map image to full URL for clients
-const formatImageUrl = (req, imgPath) => {
-    if (!imgPath) return '';
-    if (imgPath.startsWith('http://') || imgPath.startsWith('https://') || imgPath.startsWith('data:')) {
-        return imgPath;
-    }
-    const host = req.get('host');
-    const protocol = req.protocol;
-    return `${protocol}://${host}${imgPath.startsWith('/') ? '' : '/'}${imgPath}`;
-};
+const formatImageUrl = (req, imgPath) => formatUploadUrl(req, imgPath, '');
 
 // GET current route map (Public)
 router.get('/', async (req, res) => {
