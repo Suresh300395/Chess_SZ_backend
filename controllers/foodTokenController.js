@@ -4,7 +4,8 @@ const Registration = require('../models/Registration');
 const Payment = require('../models/Payment');
 const {
     reconcilePaidPaymentDocsWithRegistrations,
-    findMatchingRegistrationPlayer
+    findMatchingRegistrationPlayer,
+    isStaleCronFalsePositivePlayer
 } = require('./paymentController');
 const { MEAL_TYPES, EVENT_NAME, getTodayString, isMealTokenExpired, calculateMealPlanPricing } = require('../config/mealConfig');
 
@@ -113,12 +114,13 @@ exports.getPeople = async (req, res) => {
                         ), 0);
 
                         const fullPlayerAmount = Number(player.mealTotalAmount) || priced.totalAmount;
-                        let resolvedPaymentMode = player.mealPaymentMode || '';
-                        let resolvedPaymentStatus = player.mealPaymentStatus || '';
-                        let resolvedPaidAmount = Number(player.mealPaidAmount || 0);
-                        let resolvedPaidKeys = Array.isArray(player.paidMealKeys) ? [...player.paidMealKeys] : [];
-                        let resolvedPaidAt = player.mealPaidAt || null;
-                        let resolvedCollectedBy = player.mealCollectedBy || '';
+                        const staleFalsePositive = isStaleCronFalsePositivePlayer(player, reg.createdAt);
+                        let resolvedPaymentMode = staleFalsePositive ? 'Offline' : (player.mealPaymentMode || '');
+                        let resolvedPaymentStatus = staleFalsePositive ? 'Pending' : (player.mealPaymentStatus || '');
+                        let resolvedPaidAmount = staleFalsePositive ? 0 : Number(player.mealPaidAmount || 0);
+                        let resolvedPaidKeys = staleFalsePositive ? [] : (Array.isArray(player.paidMealKeys) ? [...player.paidMealKeys] : []);
+                        let resolvedPaidAt = staleFalsePositive ? null : (player.mealPaidAt || null);
+                        let resolvedCollectedBy = staleFalsePositive ? '' : (player.mealCollectedBy || '');
 
                         if (String(resolvedPaymentStatus).trim().toLowerCase() === 'paid') {
                             resolvedPaidAmount = resolvedPaidAmount || fullPlayerAmount;
@@ -459,6 +461,27 @@ exports.issueToken = async (req, res) => {
     }
 };
 
+const isPlayerCouponPaid = (player, regCreatedAt, mealDate, mealType) => {
+    if (!player || !mealDate || !mealType) return false;
+    if (isStaleCronFalsePositivePlayer(player, regCreatedAt)) return false;
+
+    const key = `${mealDate}_${mealType}`;
+    const paidKeys = Array.isArray(player.paidMealKeys) ? player.paidMealKeys : [];
+    if (paidKeys.includes(key)) return true;
+
+    const isFullPaid = String(player.mealPaymentStatus || '').trim().toLowerCase() === 'paid';
+    if (!isFullPaid) return false;
+
+    if (Array.isArray(player.mealPlan) && player.mealPlan.length > 0) {
+        const dayPlan = player.mealPlan.find(d => d && d.date === mealDate);
+        if (dayPlan) {
+            const mealField = mealType.toLowerCase();
+            return dayPlan[mealField] !== false;
+        }
+    }
+    return paidKeys.length === 0;
+};
+
 /**
  * 3. Issue Bulk Tokens (for whole team/university or selected participants)
  * POST /api/food-tokens/issue-bulk
@@ -513,7 +536,9 @@ exports.issueBulk = async (req, res) => {
                                 identifier: p.mobileNo,
                                 teamOrSport: reg.universityName,
                                 block: p.roomAllocation?.building || '',
-                                room: p.roomAllocation?.roomNumber || ''
+                                room: p.roomAllocation?.roomNumber || '',
+                                regCreatedAt: reg.createdAt,
+                                playerDoc: p
                             });
                         }
                     }
@@ -552,7 +577,9 @@ exports.issueBulk = async (req, res) => {
                     identifier: p.mobileNo,
                     teamOrSport: reg.universityName,
                     block: p.roomAllocation?.building || '',
-                    room: p.roomAllocation?.roomNumber || ''
+                    room: p.roomAllocation?.roomNumber || '',
+                    regCreatedAt: reg.createdAt,
+                    playerDoc: p
                 }));
             }
             if (Array.isArray(reg.coaches)) {
@@ -587,7 +614,9 @@ exports.issueBulk = async (req, res) => {
                         identifier: p.mobileNo,
                         teamOrSport: reg.universityName,
                         block: p.roomAllocation?.building || '',
-                        room: p.roomAllocation?.roomNumber || ''
+                        room: p.roomAllocation?.roomNumber || '',
+                        regCreatedAt: reg.createdAt,
+                        playerDoc: p
                     }));
                 }
                 if (Array.isArray(reg.coaches)) {
@@ -615,6 +644,7 @@ exports.issueBulk = async (req, res) => {
         const newlyIssued = [];
         const printPayloads = [];
         let totalSkipped = 0;
+        let skippedUnpaid = 0;
 
         for (const item of targetItems) {
             const currentMeal = item.mealType;
@@ -668,6 +698,15 @@ exports.issueBulk = async (req, res) => {
                         printCount: (existingToken.printCount || 1) + 1
                     });
                     continue; // Skip creating new, proceed with print
+                }
+
+                // Never generate brand-new tokens for unpaid player coupons
+                if (
+                    person.personType === 'PLAYER' &&
+                    !isPlayerCouponPaid(person.playerDoc, person.regCreatedAt, currentDate, currentMeal)
+                ) {
+                    skippedUnpaid++;
+                    continue;
                 }
 
                 let codeCreated = false;
@@ -738,6 +777,16 @@ exports.issueBulk = async (req, res) => {
             return (mealOrder[a.mealType] || 0) - (mealOrder[b.mealType] || 0);
         });
 
+        if (newlyIssued.length === 0 && printPayloads.length === 0 && skippedUnpaid > 0) {
+            return res.status(402).json({
+                message: 'Payment is required before issuing food tokens for unpaid coupons.',
+                issuedCount: 0,
+                skippedCount: totalSkipped,
+                skippedUnpaidCount: skippedUnpaid,
+                printPayloads: []
+            });
+        }
+
         let message = '';
         if (newlyIssued.length > 0 && totalSkipped > 0) {
             message = `Issued ${newlyIssued.length} new tokens & reprinted ${totalSkipped} existing tokens (${printPayloads.length} sent to printer)`;
@@ -751,6 +800,7 @@ exports.issueBulk = async (req, res) => {
             message,
             issuedCount: newlyIssued.length,
             skippedCount: totalSkipped,
+            skippedUnpaidCount: skippedUnpaid,
             totalTeamMembers: participants.length,
             printPayloads
         });
@@ -1548,6 +1598,7 @@ exports.confirmPayment = async (req, res) => {
                         player.mealTotalAmount = fullAmount;
                     }
 
+                    const wasAlreadyPaid = String(player.mealPaymentStatus || '').trim().toLowerCase() === 'paid';
                     const rawSel = (selectionsByPerson && selectionsByPerson[String(player._id)])
                         || paidSelections;
                     const normalizedKeys = Array.isArray(rawSel)
@@ -1564,13 +1615,38 @@ exports.confirmPayment = async (req, res) => {
                             }
                         }
                         player.paidMealKeys = Array.from(existingKeys);
-                        const prevPaid = Number(player.mealPaidAmount || 0);
-                        const nextPaid = fullAmount > 0
-                            ? Math.min(fullAmount, prevPaid + addedAmt)
-                            : (prevPaid + addedAmt);
-                        const coversFull = fullAmount <= 0 || nextPaid >= fullAmount;
-                        player.mealPaidAmount = coversFull ? (fullAmount || nextPaid) : nextPaid;
-                        player.mealPaymentStatus = coversFull ? 'Paid' : 'Partial';
+
+                        if (wasAlreadyPaid) {
+                            // Player already paid for their opted meals; any extra un-opted coupons expand total/paid cleanly
+                            const optedKeysAlreadyCovered = normalizedKeys.every(key => {
+                                const lastUnderscore = key.lastIndexOf('_');
+                                const mDate = key.substring(0, lastUnderscore);
+                                const mType = key.substring(lastUnderscore + 1).toLowerCase();
+                                const dayEntry = Array.isArray(player.mealPlan)
+                                    ? player.mealPlan.find(d => d && String(d.date || '').trim() === mDate)
+                                    : null;
+                                if (dayEntry) {
+                                    return dayEntry[mType] !== false && dayEntry[mType] !== 0;
+                                }
+                                return player.foodWilling === 'Yes' && (!Array.isArray(player.mealPlan) || player.mealPlan.length === 0);
+                            });
+                            if (!optedKeysAlreadyCovered && addedAmt > 0) {
+                                const prevBase = Math.max(Number(player.mealPaidAmount || 0), fullAmount);
+                                player.mealTotalAmount = prevBase + addedAmt;
+                                player.mealPaidAmount = prevBase + addedAmt;
+                            } else {
+                                player.mealPaidAmount = Math.max(Number(player.mealPaidAmount || 0), fullAmount);
+                            }
+                            player.mealPaymentStatus = 'Paid';
+                        } else {
+                            const prevPaid = Number(player.mealPaidAmount || 0);
+                            const nextPaid = fullAmount > 0
+                                ? Math.min(fullAmount, prevPaid + addedAmt)
+                                : (prevPaid + addedAmt);
+                            const coversFull = fullAmount <= 0 || nextPaid >= fullAmount;
+                            player.mealPaidAmount = coversFull ? (fullAmount || nextPaid) : nextPaid;
+                            player.mealPaymentStatus = coversFull ? 'Paid' : 'Partial';
+                        }
                     } else {
                         player.mealPaidAmount = fullAmount;
                         player.mealPaymentStatus = 'Paid';

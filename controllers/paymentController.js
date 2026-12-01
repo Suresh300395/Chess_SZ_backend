@@ -489,6 +489,67 @@ const findMatchingRegistrationPlayer = (players = [], summaryEntry = {}) => {
     }) || null;
 };
 
+const isStaleCronFalsePositivePlayer = (player, regCreatedAt) => {
+    if (!player) return false;
+    const status = String(player.mealPaymentStatus || '').trim().toUpperCase();
+    const mode = String(player.mealPaymentMode || '').trim().toLowerCase();
+    const collectedBy = String(player.mealCollectedBy || '').trim();
+    const hasOrder = Boolean(player.mealOrderId) || (Array.isArray(player.mealOrderIds) && player.mealOrderIds.length > 0);
+    const hasPaidAmt = Number(player.mealPaidAmount || 0) > 0;
+    const paidMs = player.mealPaidAt ? new Date(player.mealPaidAt).getTime() : 0;
+    const regMs = regCreatedAt ? new Date(regCreatedAt).getTime() : 0;
+    return (
+        status === 'PAID' &&
+        mode === 'online' &&
+        collectedBy === 'Razorpay Auto-Sync Cron' &&
+        !hasOrder &&
+        !hasPaidAmt &&
+        Boolean(regMs && paidMs && paidMs < regMs - 60000)
+    );
+};
+
+const healStaleCronFalsePositives = async () => {
+    try {
+        const regs = await Registration.find({
+            players: {
+                $elemMatch: {
+                    mealPaymentStatus: 'Paid',
+                    mealPaymentMode: 'Online',
+                    mealCollectedBy: 'Razorpay Auto-Sync Cron'
+                }
+            }
+        });
+        if (!Array.isArray(regs)) return 0;
+
+        let healed = 0;
+        for (const reg of regs) {
+            if (!reg || typeof reg.save !== 'function' || !Array.isArray(reg.players)) continue;
+            let regModified = false;
+            for (const player of reg.players) {
+                if (!isStaleCronFalsePositivePlayer(player, reg.createdAt)) continue;
+                player.mealPaymentMode = 'Offline';
+                player.mealPaymentStatus = 'Pending';
+                player.mealPaidAmount = 0;
+                player.paidMealKeys = [];
+                player.mealOrderId = '';
+                player.mealOrderIds = [];
+                player.mealPaymentId = '';
+                player.mealPaidAt = null;
+                player.mealCollectedBy = '';
+                regModified = true;
+                healed++;
+            }
+            if (regModified) {
+                if (typeof reg.markModified === 'function') reg.markModified('players');
+                await reg.save();
+            }
+        }
+        return healed;
+    } catch (_) {
+        return 0;
+    }
+};
+
 /**
  * Reconciles verified PAID Razorpay Payment documents against Registration players.
  * Never overwrites players whose mealPaymentStatus is already 'Paid' (e.g., cash desk payments),
@@ -500,6 +561,7 @@ const reconcilePaidPaymentDocsWithRegistrations = async ({
     allowCreateMissingPlayer = false,
     minAgeMsForUnlinked = 0
 } = {}) => {
+    await healStaleCronFalsePositives();
     const adminActor = actor || 'Razorpay Online';
     const paidOrders = await Payment.find({
         gateway: 'RAZORPAY',
@@ -678,6 +740,7 @@ const reconcilePaidPaymentDocsWithRegistrations = async ({
 
 exports.reconcilePaidPaymentDocsWithRegistrations = reconcilePaidPaymentDocsWithRegistrations;
 exports.findMatchingRegistrationPlayer = findMatchingRegistrationPlayer;
+exports.isStaleCronFalsePositivePlayer = isStaleCronFalsePositivePlayer;
 
 const extractAiuIdsFromNotes = (notes) => {
     const raw = notes && typeof notes === 'object' ? (notes.aiuId || notes.aiu_id || '') : '';
@@ -860,12 +923,22 @@ const runRazorpayPendingSync = async ({ actor = 'Razorpay Sync', onlyIfPending =
         }
 
         // 3. Auto-capture authorized payments & index confirmed (captured) payments
+        const isServerTestingMode = resolveTestingMode(false);
+        const allLocalOrders = await Payment.find({ gateway: 'RAZORPAY' }).select('orderId status').lean().catch(() => []);
+        const knownLocalOrderIds = new Set(
+            (Array.isArray(allLocalOrders) ? allLocalOrders : []).map(o => o.orderId).filter(Boolean)
+        );
+
         const confirmedByOrderId = new Map();
         const confirmedByAiuId = new Map();
         let confirmedCount = 0;
 
         for (const rawPay of allRpPayments) {
             if (!rawPay || (rawPay.status !== 'captured' && rawPay.status !== 'authorized')) continue;
+            // Never let testingMode ₹1 Razorpay transactions settle real orders/players in production mode
+            const rpIsTesting = String(rawPay.notes?.testingMode || '').trim().toLowerCase() === 'true';
+            if (!isServerTestingMode && rpIsTesting) continue;
+
             const rpPay = await captureIfAuthorized(rawPay, authHeader);
             if (rpPay.status !== 'captured') continue;
 
@@ -874,10 +947,13 @@ const runRazorpayPendingSync = async ({ actor = 'Razorpay Sync', onlyIfPending =
                 confirmedByOrderId.set(rpPay.order_id, rpPay);
             }
 
-            const aiuIds = extractAiuIdsFromNotes(rpPay.notes);
-            for (const aiuId of aiuIds) {
-                if (!confirmedByAiuId.has(aiuId)) {
-                    confirmedByAiuId.set(aiuId, rpPay);
+            // Only index by AIU-ID if the Razorpay order actually exists in this database
+            if (rpPay.order_id && knownLocalOrderIds.has(rpPay.order_id)) {
+                const aiuIds = extractAiuIdsFromNotes(rpPay.notes);
+                for (const aiuId of aiuIds) {
+                    if (!confirmedByAiuId.has(aiuId)) {
+                        confirmedByAiuId.set(aiuId, rpPay);
+                    }
                 }
             }
         }
@@ -927,23 +1003,29 @@ const runRazorpayPendingSync = async ({ actor = 'Razorpay Sync', onlyIfPending =
             }
         }
 
-        // 5. Reconcile unpaid Registration players by AIU-ID or mealOrderId (never overwrite already-Paid desk payments)
+        // 5. Reconcile unpaid Registration players by AIU-ID or mealOrderId ONLY for local DB orders (never touch Offline-pending unless covered by Step 6)
         const registrations = await Registration.find({ 'players.foodWilling': 'Yes' });
         for (const reg of registrations) {
             let regModified = false;
             for (const player of (reg.players || [])) {
                 if (player.foodWilling !== 'Yes') continue;
                 if (String(player.mealPaymentStatus || '').trim().toUpperCase() === 'PAID') continue;
+                const mode = String(player.mealPaymentMode || '').trim().toLowerCase();
+                if (mode === 'offline') continue;
 
                 const playerAiuId = normalizeAiuId(player.aiuId);
                 let matchedRp = null;
-                if (playerAiuId && confirmedByAiuId.has(playerAiuId)) {
-                    matchedRp = confirmedByAiuId.get(playerAiuId);
-                } else if (player.mealOrderId && confirmedByOrderId.has(player.mealOrderId)) {
+                if (player.mealOrderId && confirmedByOrderId.has(player.mealOrderId)) {
                     matchedRp = confirmedByOrderId.get(player.mealOrderId);
+                } else if (playerAiuId && confirmedByAiuId.has(playerAiuId)) {
+                    matchedRp = confirmedByAiuId.get(playerAiuId);
                 }
 
-                if (matchedRp) {
+                if (matchedRp && matchedRp.order_id && knownLocalOrderIds.has(matchedRp.order_id)) {
+                    const matchedTime = matchedRp.created_at ? new Date(matchedRp.created_at * 1000) : null;
+                    if (reg.createdAt && matchedTime && matchedTime.getTime() < new Date(reg.createdAt).getTime() - 60000) {
+                        continue;
+                    }
                     player.mealPaymentMode = 'Online';
                     player.mealPaymentStatus = 'Paid';
                     player.mealPaidAt = matchedRp.created_at ? new Date(matchedRp.created_at * 1000) : new Date();

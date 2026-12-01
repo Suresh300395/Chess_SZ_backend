@@ -262,6 +262,7 @@ describe('Registration Login Eligibility & Empty Submission Guard', () => {
             });
 
             // 1 day meal: 50 + 100 + 100 = 250 per player => 500 total for 2 players
+            Payment.find = () => ({ sort: async () => [] });
             Payment.findOne = async () => ({
                 orderId: 'order_multi_123',
                 paymentId: 'pay_multi_123',

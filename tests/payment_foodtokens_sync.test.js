@@ -43,19 +43,24 @@ describe('Payment -> FoodTokens synchronization', () => {
         regFindOne: Registration.findOne,
         userFindById: User.findById,
         tokenFind: FoodToken.find,
+        tokenCreate: FoodToken.create,
+        tokenUpdateOne: FoodToken.updateOne,
         fetch: global.fetch,
         rpKeyId: process.env.RAZORPAY_KEY_ID,
-        rpKeySecret: process.env.RAZORPAY_KEY_SECRET
+        rpKeySecret: process.env.RAZORPAY_KEY_SECRET,
+        paymentTesting: process.env.PAYMENT_TESTING
     };
 
     beforeEach(() => {
         Payment.find = originals.paymentFind;
         Payment.findOne = originals.paymentFindOne;
-        Registration.find = originals.regFind;
+        Registration.find = () => createChainableQuery([]);
         Registration.findById = originals.regFindById;
         Registration.findOne = originals.regFindOne;
         User.findById = originals.userFindById;
         FoodToken.find = originals.tokenFind;
+        FoodToken.create = originals.tokenCreate;
+        FoodToken.updateOne = originals.tokenUpdateOne;
         global.fetch = originals.fetch;
     });
 
@@ -67,9 +72,16 @@ describe('Payment -> FoodTokens synchronization', () => {
         Registration.findOne = originals.regFindOne;
         User.findById = originals.userFindById;
         FoodToken.find = originals.tokenFind;
+        FoodToken.create = originals.tokenCreate;
+        FoodToken.updateOne = originals.tokenUpdateOne;
         global.fetch = originals.fetch;
         process.env.RAZORPAY_KEY_ID = originals.rpKeyId;
         process.env.RAZORPAY_KEY_SECRET = originals.rpKeySecret;
+        if (originals.paymentTesting === undefined) {
+            delete process.env.PAYMENT_TESTING;
+        } else {
+            process.env.PAYMENT_TESTING = originals.paymentTesting;
+        }
     });
 
     test('reconcilePaidPaymentDocsWithRegistrations updates Offline/Pending players covered by a linked PAID Razorpay order while preserving already Paid Offline players', async () => {
@@ -534,5 +546,255 @@ describe('Payment -> FoodTokens synchronization', () => {
         assert.equal(res.body.mealPayment.mode, 'Online');
         assert.equal(res.body.mealPayment.orderId, 'order_U6ceibXP2zkeeQ');
         assert.equal(res.body.mealPayment.paymentId, 'pay_U6cfCZ3t3nms5y');
+    });
+
+    test('confirmPayment expands mealTotalAmount cleanly when an already-Paid player pays for an extra un-opted coupon', async () => {
+        const regId = new mongoose.Types.ObjectId();
+        const playerId = new mongoose.Types.ObjectId();
+
+        const regDoc = {
+            _id: regId,
+            universityName: 'A P J Abdul Kalam Technological University',
+            players: [
+                {
+                    _id: playerId,
+                    playerName: 'ABEL M S',
+                    aiuId: 'AIU-ABEL-1',
+                    mobileNo: '9876500001',
+                    foodWilling: 'Yes',
+                    mealTotalAmount: 200,
+                    mealPaidAmount: 0,
+                    paidMealKeys: [],
+                    mealOrderIds: [],
+                    mealPaymentMode: 'Online',
+                    mealPaymentStatus: 'Paid',
+                    arrivalDate: '2026-12-01',
+                    departureDate: '2026-12-05',
+                    mealPlan: [
+                        { date: '2026-12-01', breakfast: false, lunch: true, dinner: true, amount: 200 }
+                    ]
+                }
+            ],
+            save: async () => regDoc
+        };
+
+        Registration.findById = async () => regDoc;
+
+        const res = createMockRes();
+        await foodTokenController.confirmPayment({
+            user: { username: 'desk_admin' },
+            body: {
+                registrationId: String(regId),
+                personRefs: [String(playerId)],
+                paymentMode: 'Offline',
+                selectionsByPerson: {
+                    [String(playerId)]: [{ mealDate: '2026-12-01', mealType: 'Breakfast' }]
+                }
+            }
+        }, res);
+
+        assert.equal(res.statusCode, 200);
+        assert.equal(regDoc.players[0].mealPaymentStatus, 'Paid');
+        assert.equal(regDoc.players[0].mealTotalAmount, 250);
+        assert.equal(regDoc.players[0].mealPaidAmount, 250);
+        assert.deepEqual(regDoc.players[0].paidMealKeys, ['2026-12-01_Breakfast']);
+    });
+
+    test('runRazorpayPendingSync never marks Offline-pending players Paid from testingMode or orphaned Razorpay transactions', async () => {
+        process.env.RAZORPAY_KEY_ID = 'rzp_live_test';
+        process.env.RAZORPAY_KEY_SECRET = 'secret';
+        process.env.PAYMENT_TESTING = 'false';
+
+        const regId = new mongoose.Types.ObjectId();
+        let saved = false;
+
+        const regDoc = {
+            _id: regId,
+            universityName: 'Alagappa University',
+            createdAt: new Date('2026-12-01T06:29:32.518Z'),
+            coaches: [],
+            players: [
+                {
+                    _id: new mongoose.Types.ObjectId(),
+                    playerName: 'Radhakrishnan S',
+                    aiuId: 'AIU-26-05-0056505',
+                    mealPaymentMode: 'Offline',
+                    mealPaymentStatus: 'Pending',
+                    mealTotalAmount: 1250,
+                    mealPaidAmount: 0,
+                    mealOrderIds: []
+                },
+                {
+                    _id: new mongoose.Types.ObjectId(),
+                    playerName: 'JAFER N',
+                    aiuId: 'AIU-26-06-0056540',
+                    mealPaymentMode: 'Offline',
+                    mealPaymentStatus: 'Pending',
+                    mealTotalAmount: 1250,
+                    mealPaidAmount: 0,
+                    mealOrderIds: []
+                }
+            ],
+            markModified: () => {},
+            save: async () => {
+                saved = true;
+            }
+        };
+
+        const orphanTestPayment = {
+            id: 'pay_U6MC484i1CpY9b',
+            order_id: 'order_U6MBugFkhoF3mu',
+            status: 'captured',
+            method: 'upi',
+            amount: 102,
+            created_at: Math.floor(new Date('2026-11-30T10:39:57.000Z').getTime() / 1000),
+            notes: {
+                aiuId: 'AIU-26-05-0056505, AIU-26-06-0056540',
+                testingMode: 'true'
+            }
+        };
+
+        const orphanNonTestPayment = {
+            id: 'pay_OrphanLive999',
+            order_id: 'order_UnknownOrder999',
+            status: 'captured',
+            method: 'upi',
+            amount: 250000,
+            created_at: Math.floor(new Date('2026-12-01T07:00:00.000Z').getTime() / 1000),
+            notes: {
+                aiuId: 'AIU-26-05-0056505, AIU-26-06-0056540'
+            }
+        };
+
+        global.fetch = async (url) => {
+            if (String(url).includes('/v1/payments?')) {
+                return { ok: true, json: async () => ({ items: [orphanTestPayment, orphanNonTestPayment] }) };
+            }
+            return { ok: false, json: async () => ({}) };
+        };
+
+        Payment.find = (filter = {}) => {
+            if (filter?.status && filter.status.$ne === 'PAID') {
+                return createChainableQuery([]);
+            }
+            if (filter?.status === 'PAID') {
+                return createChainableQuery([]);
+            }
+            return createChainableQuery([{ orderId: 'order_U6gerBt6ggSjhz', status: 'PAID' }]);
+        };
+        Payment.findOne = () => createChainableQuery(null);
+        Registration.find = () => createChainableQuery([regDoc]);
+
+        const result = await paymentController.runRazorpayPendingSync({
+            actor: 'Razorpay Auto-Sync Cron',
+            onlyIfPending: false
+        });
+
+        assert.equal(saved, false);
+        assert.equal(result.updatedOrders, 0);
+        assert.equal(result.updatedPlayers, 0);
+        assert.equal(regDoc.players[0].mealPaymentMode, 'Offline');
+        assert.equal(regDoc.players[0].mealPaymentStatus, 'Pending');
+        assert.equal(regDoc.players[1].mealPaymentMode, 'Offline');
+        assert.equal(regDoc.players[1].mealPaymentStatus, 'Pending');
+    });
+
+    test('foodTokenController.issueBulk issues tokens ONLY for Paid players and skips Offline/Pending teammates when registrationId is passed', async () => {
+        const regId = new mongoose.Types.ObjectId();
+        const paidId = new mongoose.Types.ObjectId();
+        const unpaidId = new mongoose.Types.ObjectId();
+
+        Registration.findById = () => createChainableQuery({
+            _id: regId,
+            universityName: 'Alagappa University',
+            createdAt: new Date('2026-12-01T06:29:32.518Z'),
+            coaches: [],
+            players: [
+                {
+                    _id: paidId,
+                    playerName: 'Manoj Guru R',
+                    mobileNo: '7339526444',
+                    foodWilling: 'Yes',
+                    mealPaymentMode: 'Online',
+                    mealPaymentStatus: 'Paid',
+                    mealPaidAmount: 1200,
+                    mealPlan: [{ date: '2026-12-01', breakfast: false, lunch: true, dinner: true }]
+                },
+                {
+                    _id: unpaidId,
+                    playerName: 'JAFER N',
+                    mobileNo: '9176485468',
+                    foodWilling: 'Yes',
+                    mealPaymentMode: 'Offline',
+                    mealPaymentStatus: 'Pending',
+                    mealPaidAmount: 0,
+                    mealPlan: [{ date: '2026-12-01', breakfast: false, lunch: true, dinner: true }]
+                }
+            ]
+        });
+
+        FoodToken.find = () => createChainableQuery([]);
+        const createdNames = [];
+        FoodToken.create = async (doc) => {
+            createdNames.push(doc.name);
+            return doc;
+        };
+
+        const res = createMockRes();
+        await foodTokenController.issueBulk({
+            user: { username: 'admin_meals' },
+            body: {
+                registrationId: String(regId),
+                selections: [{ mealDate: '2026-12-01', mealType: 'Lunch' }]
+            }
+        }, res);
+
+        assert.equal(res.statusCode, 200);
+        assert.deepEqual(createdNames, ['Manoj Guru R']);
+        assert.equal(res.body.issuedCount, 1);
+        assert.equal(res.body.skippedUnpaidCount, 1);
+    });
+
+    test('reconcilePaidPaymentDocsWithRegistrations heals stale pre-registration Razorpay Auto-Sync Cron false positives back to Offline/Pending', async () => {
+        const regId = new mongoose.Types.ObjectId();
+        let saved = false;
+        const regDoc = {
+            _id: regId,
+            universityName: 'Alagappa University',
+            createdAt: new Date('2026-12-01T06:29:32.518Z'),
+            coaches: [],
+            players: [
+                {
+                    _id: new mongoose.Types.ObjectId(),
+                    playerName: 'Radhakrishnan S',
+                    aiuId: 'AIU-26-05-0056505',
+                    foodWilling: 'Yes',
+                    mealPaymentMode: 'Online',
+                    mealPaymentStatus: 'Paid',
+                    mealPaidAmount: 0,
+                    mealOrderId: '',
+                    mealOrderIds: [],
+                    mealPaidAt: new Date('2026-11-30T10:39:57.000Z'),
+                    mealCollectedBy: 'Razorpay Auto-Sync Cron'
+                }
+            ],
+            markModified: () => {},
+            save: async () => {
+                saved = true;
+            }
+        };
+
+        Registration.find = () => createChainableQuery([regDoc]);
+        Payment.find = () => createChainableQuery([]);
+
+        await paymentController.reconcilePaidPaymentDocsWithRegistrations({
+            actor: 'Razorpay Online'
+        });
+
+        assert.equal(saved, true);
+        assert.equal(regDoc.players[0].mealPaymentMode, 'Offline');
+        assert.equal(regDoc.players[0].mealPaymentStatus, 'Pending');
+        assert.equal(regDoc.players[0].mealCollectedBy, '');
+        assert.equal(regDoc.players[0].mealPaidAt, null);
     });
 });
