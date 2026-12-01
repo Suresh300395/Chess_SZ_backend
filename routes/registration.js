@@ -2494,8 +2494,14 @@ const syncExistingCautionDeposits = async () => {
     }
 };
 
-// Run auto-sync safely in background
-syncExistingCautionDeposits();
+// Run auto-sync safely only after MongoDB connection is established
+if (mongoose.connection.readyState === 1) {
+    syncExistingCautionDeposits();
+} else {
+    mongoose.connection.once('connected', () => {
+        syncExistingCautionDeposits();
+    });
+}
 
 router.eligibilityHelpers = {
     hasTravelDetails,
