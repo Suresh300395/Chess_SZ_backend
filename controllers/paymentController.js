@@ -49,12 +49,20 @@ const computeServerMealSummary = (rawPlayers = [], commonPlayerDetails = {}) => 
         );
         if (priced.totalAmount > 0) {
             actualAmount += priced.totalAmount;
+            const paidMealKeys = [];
+            for (const day of (priced.mealPlan || [])) {
+                if (!day?.date) continue;
+                if (day.breakfast !== false) paidMealKeys.push(`${day.date}_Breakfast`);
+                if (day.lunch !== false) paidMealKeys.push(`${day.date}_Lunch`);
+                if (day.dinner !== false) paidMealKeys.push(`${day.date}_Dinner`);
+            }
             playersSummary.push({
                 playerName: String(p.playerName || '').trim(),
                 aiuId: String(p.aiuId || '').trim(),
                 mobileNo: String(p.mobileNo || '').trim(),
                 actualAmount: priced.totalAmount,
-                mealDaysCount: (priced.mealPlan || []).length
+                mealDaysCount: (priced.mealPlan || []).length,
+                paidMealKeys
             });
         }
     }
@@ -300,6 +308,18 @@ exports.verifyPayment = async (req, res) => {
  */
 exports.getAllPayments = async (req, res) => {
     try {
+        // Ensure any confirmed PAID Razorpay orders whose players are still Pending in Registration
+        // are synced before building offline/pending vs online summaries.
+        try {
+            await reconcilePaidPaymentDocsWithRegistrations({
+                actor: 'Razorpay Online',
+                allowCreateMissingPlayer: false,
+                minAgeMsForUnlinked: 60000
+            });
+        } catch (syncErr) {
+            console.warn('Pre-getAllPayments reconciliation warning:', syncErr.message);
+        }
+
         // 1. Online Razorpay food payments
         const onlinePayments = await Payment.find({})
             .sort({ createdAt: -1 })
@@ -324,7 +344,10 @@ exports.getAllPayments = async (req, res) => {
                             player.arrivalDate,
                             player.departureDate
                         );
+                        const fullAmount = Number(player.mealTotalAmount) || priced.totalAmount || 0;
+                        const paidAmt = Math.min(fullAmount, Number(player.mealPaidAmount || 0));
                         const isPaid = (player.mealPaymentStatus || '').toUpperCase() === 'PAID';
+                        const remainingAmt = isPaid ? 0 : Math.max(0, fullAmount - paidAmt);
                         offlineFoodPayments.push({
                             _id: player._id,
                             registrationId: reg._id,
@@ -333,10 +356,12 @@ exports.getAllPayments = async (req, res) => {
                             mobileNo: player.mobileNo || '',
                             aiuId: player.aiuId || '',
                             gender: player.gender || '',
-                            mealTotalAmount: Number(player.mealTotalAmount) || priced.totalAmount || 0,
+                            mealTotalAmount: isPaid ? fullAmount : remainingAmt,
+                            mealFullAmount: fullAmount,
+                            mealPaidAmount: isPaid ? fullAmount : paidAmt,
                             mealDaysCount: (priced.mealPlan || []).length,
                             mealPaymentMode: 'Offline',
-                            mealPaymentStatus: isPaid ? 'PAID' : 'PENDING',
+                            mealPaymentStatus: isPaid ? 'PAID' : (paidAmt > 0 ? 'PARTIAL' : 'PENDING'),
                             mealPaidAt: player.mealPaidAt || null,
                             mealCollectedBy: player.mealCollectedBy || '',
                             updatedAt: player.mealPaidAt || reg.updatedAt
@@ -368,10 +393,14 @@ exports.getAllPayments = async (req, res) => {
         let offlinePendingCount = 0;
         for (const off of offlineFoodPayments) {
             const amt = Number(off.mealTotalAmount || 0);
+            const partialPaid = Number(off.mealPaidAmount || 0);
             if (off.mealPaymentStatus === 'PAID') {
                 offlinePaidCount++;
                 offlinePaidTotal += amt;
             } else {
+                if (partialPaid > 0) {
+                    offlinePaidTotal += partialPaid;
+                }
                 offlinePendingCount++;
                 offlinePendingTotal += amt;
             }
@@ -432,6 +461,213 @@ exports.getAllPayments = async (req, res) => {
 };
 
 const normalizeAiuId = (val) => String(val || '').trim().toUpperCase();
+const normalizeMobile = (val) => String(val || '').replace(/\D/g, '').slice(-10);
+const normalizeNameKey = (val) => String(val || '').trim().replace(/\s+/g, ' ').toLowerCase();
+
+const findMatchingRegistrationPlayer = (players = [], summaryEntry = {}) => {
+    const psAiu = normalizeAiuId(summaryEntry?.aiuId);
+    const psMobile = normalizeMobile(summaryEntry?.mobileNo);
+    const psName = normalizeNameKey(summaryEntry?.playerName);
+    if (!psAiu && !psMobile && !psName) return null;
+
+    return (Array.isArray(players) ? players : []).find(p => {
+        if (!p) return false;
+        if (psAiu && normalizeAiuId(p.aiuId) === psAiu) return true;
+        if (psMobile && psMobile.length === 10 && normalizeMobile(p.mobileNo) === psMobile) return true;
+        if (psName && normalizeNameKey(p.playerName) === psName) return true;
+        return false;
+    }) || null;
+};
+
+/**
+ * Reconciles verified PAID Razorpay Payment documents against Registration players.
+ * Never overwrites players whose mealPaymentStatus is already 'Paid' (e.g., cash desk payments),
+ * while ensuring unpaid players (including prior 'Offline' / 'Pending' selections) who completed
+ * online Razorpay payment are marked as 'Online' / 'Paid'.
+ */
+const reconcilePaidPaymentDocsWithRegistrations = async ({
+    actor = 'Razorpay Online',
+    allowCreateMissingPlayer = false,
+    minAgeMsForUnlinked = 0
+} = {}) => {
+    const adminActor = actor || 'Razorpay Online';
+    const paidOrders = await Payment.find({
+        gateway: 'RAZORPAY',
+        status: 'PAID',
+        'playersSummary.0': { $exists: true }
+    });
+
+    const updatedDetails = [];
+    let updatedPlayers = 0;
+    const nowMs = Date.now();
+
+    for (const orderDoc of paidOrders) {
+        if (!orderDoc.registrationId && minAgeMsForUnlinked > 0) {
+            const docTime = new Date(orderDoc.paidAt || orderDoc.updatedAt || orderDoc.createdAt || 0).getTime();
+            if (docTime > 0 && (nowMs - docTime) < minAgeMsForUnlinked) {
+                continue;
+            }
+        }
+
+        let reg = null;
+        if (orderDoc.registrationId) {
+            reg = await Registration.findById(orderDoc.registrationId);
+        }
+        if (!reg && orderDoc.universityName) {
+            const escapedUni = String(orderDoc.universityName).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            reg = await Registration.findOne({ universityName: { $regex: `^${escapedUni}$`, $options: 'i' } });
+        }
+        if (!reg) continue;
+
+        let regModified = false;
+        const templatePlayer = (reg.players || []).find(p => p.arrivalDate || p.departureDate) || reg.players?.[0] || {};
+        const normUni = String(reg.universityName || '').trim().toLowerCase();
+
+        for (const ps of (orderDoc.playersSummary || [])) {
+            const psAiu = normalizeAiuId(ps?.aiuId);
+            const psName = normalizeNameKey(ps?.playerName);
+            const psMobile = normalizeMobile(ps?.mobileNo);
+            if (!psAiu && !psName && !psMobile) continue;
+
+            const matchedPlayer = findMatchingRegistrationPlayer(reg.players, ps);
+
+            if (matchedPlayer) {
+                const appliedOrders = new Set([
+                    ...(Array.isArray(matchedPlayer.mealOrderIds) ? matchedPlayer.mealOrderIds : []),
+                    ...(matchedPlayer.mealOrderId ? [matchedPlayer.mealOrderId] : [])
+                ].filter(Boolean));
+                if (appliedOrders.has(orderDoc.orderId)) {
+                    continue;
+                }
+
+                const isAlreadyPaid = String(matchedPlayer.mealPaymentStatus || '').trim().toUpperCase() === 'PAID';
+                if (!isAlreadyPaid) {
+                    const pricedFull = calculateMealPlanPricing(
+                        matchedPlayer.mealPlan,
+                        'Yes',
+                        matchedPlayer.arrivalDate,
+                        matchedPlayer.departureDate
+                    );
+                    const fullAmount = Number(matchedPlayer.mealTotalAmount) || pricedFull.totalAmount || Number(ps.actualAmount || 0);
+                    const incomingAmount = Number(ps.actualAmount || 0);
+                    const incomingKeys = Array.isArray(ps.paidMealKeys) ? ps.paidMealKeys.filter(Boolean) : [];
+                    const mergedKeySet = new Set([
+                        ...(Array.isArray(matchedPlayer.paidMealKeys) ? matchedPlayer.paidMealKeys : []),
+                        ...incomingKeys
+                    ]);
+                    if (mergedKeySet.size > 0) {
+                        matchedPlayer.paidMealKeys = Array.from(mergedKeySet);
+                    }
+
+                    const nextPaidAmount = incomingKeys.length === 0 && (fullAmount <= 0 || incomingAmount >= fullAmount)
+                        ? (fullAmount || incomingAmount)
+                        : Math.min(
+                            fullAmount || (Number(matchedPlayer.mealPaidAmount || 0) + incomingAmount),
+                            Number(matchedPlayer.mealPaidAmount || 0) + incomingAmount
+                        );
+
+                    const coversFull = fullAmount <= 0
+                        ? incomingKeys.length === 0
+                        : nextPaidAmount >= fullAmount;
+
+                    matchedPlayer.foodWilling = 'Yes';
+                    matchedPlayer.mealPaymentMode = 'Online';
+                    matchedPlayer.mealPaidAmount = nextPaidAmount;
+                    matchedPlayer.mealPaymentStatus = coversFull ? 'Paid' : 'Partial';
+                    matchedPlayer.mealPaidAt = orderDoc.paidAt || new Date();
+                    matchedPlayer.mealCollectedBy = matchedPlayer.mealCollectedBy || adminActor;
+                    matchedPlayer.mealOrderId = orderDoc.orderId;
+                    matchedPlayer.mealOrderIds = Array.from(new Set([...appliedOrders, orderDoc.orderId]));
+                    matchedPlayer.mealPaymentId = orderDoc.paymentId || '';
+                    if (!matchedPlayer.mobileNo && ps.mobileNo) matchedPlayer.mobileNo = ps.mobileNo;
+                    if (!matchedPlayer.aiuId && ps.aiuId) matchedPlayer.aiuId = ps.aiuId;
+                    if (!matchedPlayer.mealTotalAmount && fullAmount) matchedPlayer.mealTotalAmount = fullAmount;
+                    regModified = true;
+                    updatedPlayers++;
+                    updatedDetails.push({
+                        type: 'player',
+                        playerName: matchedPlayer.playerName || '',
+                        aiuId: matchedPlayer.aiuId || '',
+                        universityName: reg.universityName || '',
+                        orderId: orderDoc.orderId,
+                        paymentId: orderDoc.paymentId || ''
+                    });
+                }
+            } else if (allowCreateMissingPlayer) {
+                // Player paid online before Registration submit completed (e.g. Synced from AIU Roster)
+                const normAiuClean = psAiu.replace(/[^A-Z0-9]/g, '');
+                let mapping = null;
+                if (normAiuClean) {
+                    mapping = await PlayerMapping.findOne({ normalizedAiuId: normAiuClean });
+                }
+                if (!mapping && psName && normUni) {
+                    const mappings = await PlayerMapping.find({ normalizedUniversityName: normUni });
+                    mapping = mappings.find(m => normalizeNameKey(m.playerName) === psName) || null;
+                }
+
+                const arrDate = templatePlayer.arrivalDate || '';
+                const depDate = templatePlayer.departureDate || '';
+                const priced = calculateMealPlanPricing(templatePlayer.mealPlan || [], 'Yes', arrDate, depDate);
+
+                reg.players.push({
+                    playerName: mapping?.playerName || ps.playerName || '',
+                    fideId: '',
+                    aiuId: mapping?.aiuId || ps.aiuId || '',
+                    mobileNo: ps.mobileNo || '',
+                    gender: 'Male',
+                    dob: mapping?.dob || '',
+                    foodWilling: 'Yes',
+                    mealPlan: priced.mealPlan || [],
+                    mealTotalAmount: ps.actualAmount || priced.totalAmount || 0,
+                    mealPaymentMode: 'Online',
+                    mealPaymentStatus: 'Paid',
+                    mealPaidAt: orderDoc.paidAt || new Date(),
+                    mealCollectedBy: adminActor,
+                    mealOrderId: orderDoc.orderId,
+                    mealPaymentId: orderDoc.paymentId || '',
+                    transportMode: templatePlayer.transportMode || 'Train',
+                    transportNumber: templatePlayer.transportNumber || '',
+                    arrivalDate: arrDate,
+                    arrivalTime: templatePlayer.arrivalTime || '',
+                    departureDate: depDate,
+                    departureTime: templatePlayer.departureTime || '',
+                    accommodation: templatePlayer.accommodation || 'Yes'
+                });
+                regModified = true;
+                updatedPlayers++;
+
+                if (mapping) {
+                    const addedPlayer = reg.players[reg.players.length - 1];
+                    mapping.registrationId = reg._id;
+                    mapping.syncedRegistrationPlayerId = addedPlayer._id;
+                    await mapping.save();
+                }
+
+                updatedDetails.push({
+                    type: 'player',
+                    playerName: mapping?.playerName || ps.playerName || '',
+                    aiuId: mapping?.aiuId || ps.aiuId || '',
+                    universityName: reg.universityName || '',
+                    orderId: orderDoc.orderId,
+                    paymentId: orderDoc.paymentId || ''
+                });
+            }
+        }
+
+        if (regModified) {
+            await reg.save();
+        }
+        if (!orderDoc.registrationId) {
+            orderDoc.registrationId = reg._id;
+            await orderDoc.save();
+        }
+    }
+
+    return { updatedPlayers, updatedDetails };
+};
+
+exports.reconcilePaidPaymentDocsWithRegistrations = reconcilePaidPaymentDocsWithRegistrations;
+exports.findMatchingRegistrationPlayer = findMatchingRegistrationPlayer;
 
 const extractAiuIdsFromNotes = (notes) => {
     const raw = notes && typeof notes === 'object' ? (notes.aiuId || notes.aiu_id || '') : '';
@@ -518,16 +754,35 @@ const runRazorpayPendingSync = async ({ actor = 'Razorpay Sync', onlyIfPending =
         ]);
 
         if (pendingOrdersCount === 0 && pendingOnlinePlayersCount === 0 && unlinkedPaidCount === 0) {
+            const dbReconcile = await reconcilePaidPaymentDocsWithRegistrations({
+                actor: actor || 'Razorpay Online',
+                allowCreateMissingPlayer: false,
+                minAgeMsForUnlinked: 0
+            });
+            if (dbReconcile.updatedPlayers > 0) {
+                try {
+                    const socket = require('../socket');
+                    if (socket && socket.getIO()) {
+                        socket.getIO().emit('foodTokenUpdated');
+                        socket.getIO().emit('universityUpdated');
+                        socket.getIO().emit('playerMappingUpdated');
+                    }
+                } catch (_) {
+                    // Socket may not be initialized
+                }
+            }
             return {
                 success: true,
-                skipped: true,
-                reason: 'No pending Razorpay records',
+                skipped: dbReconcile.updatedPlayers === 0,
+                reason: dbReconcile.updatedPlayers > 0 ? 'Reconciled local PAID orders' : 'No pending Razorpay records',
                 checkedRazorpayPayments: 0,
                 confirmedRazorpayPayments: 0,
                 updatedOrders: 0,
-                updatedPlayers: 0,
-                details: [],
-                message: 'No pending Razorpay records to sync.'
+                updatedPlayers: dbReconcile.updatedPlayers,
+                details: dbReconcile.updatedDetails,
+                message: dbReconcile.updatedPlayers > 0
+                    ? `Synced ${dbReconcile.updatedPlayers} player(s) from verified Razorpay records.`
+                    : 'No pending Razorpay records to sync.'
             };
         }
     }
@@ -663,15 +918,13 @@ const runRazorpayPendingSync = async ({ actor = 'Razorpay Sync', onlyIfPending =
             }
         }
 
-        // 5. Reconcile pending Razorpay/Online Registration players by AIU-ID (never touch Desk Collection / Offline)
+        // 5. Reconcile unpaid Registration players by AIU-ID or mealOrderId (never overwrite already-Paid desk payments)
         const registrations = await Registration.find({ 'players.foodWilling': 'Yes' });
         for (const reg of registrations) {
             let regModified = false;
             for (const player of (reg.players || [])) {
                 if (player.foodWilling !== 'Yes') continue;
-                if (String(player.mealPaymentStatus || '').toUpperCase() === 'PAID') continue;
-                const mode = String(player.mealPaymentMode || '').trim().toLowerCase();
-                if (mode === 'offline') continue;
+                if (String(player.mealPaymentStatus || '').trim().toUpperCase() === 'PAID') continue;
 
                 const playerAiuId = normalizeAiuId(player.aiuId);
                 let matchedRp = null;
@@ -714,133 +967,13 @@ const runRazorpayPendingSync = async ({ actor = 'Razorpay Sync', onlyIfPending =
         }
 
         // 6. Cross-check PAID Razorpay Payment docs against Registration & PlayerMapping
-        //    (handles cases where payment succeeded on Razorpay/Payment doc, but Registration wasn't updated)
-        const paidOrders = await Payment.find({
-            gateway: 'RAZORPAY',
-            status: 'PAID',
-            'playersSummary.0': { $exists: true }
+        const step6Result = await reconcilePaidPaymentDocsWithRegistrations({
+            actor: adminActor,
+            allowCreateMissingPlayer: true,
+            minAgeMsForUnlinked: 0
         });
-
-        for (const orderDoc of paidOrders) {
-            let reg = null;
-            if (orderDoc.registrationId) {
-                reg = await Registration.findById(orderDoc.registrationId);
-            }
-            if (!reg && orderDoc.universityName) {
-                const escapedUni = String(orderDoc.universityName).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                reg = await Registration.findOne({ universityName: { $regex: `^${escapedUni}$`, $options: 'i' } });
-            }
-            if (!reg) continue;
-
-            let regModified = false;
-            const templatePlayer = (reg.players || []).find(p => p.arrivalDate || p.departureDate) || reg.players?.[0] || {};
-            const normUni = String(reg.universityName || '').trim().toLowerCase();
-
-            for (const ps of (orderDoc.playersSummary || [])) {
-                const psAiu = normalizeAiuId(ps?.aiuId);
-                const psName = String(ps?.playerName || '').trim().toLowerCase();
-                if (!psAiu && !psName) continue;
-
-                let matchedPlayer = (reg.players || []).find(p => {
-                    if (psAiu && normalizeAiuId(p.aiuId) === psAiu) return true;
-                    if (psName && String(p.playerName || '').trim().toLowerCase() === psName) return true;
-                    return false;
-                });
-
-                if (matchedPlayer) {
-                    const isAlreadyPaid = String(matchedPlayer.mealPaymentStatus || '').toUpperCase() === 'PAID';
-                    const isOffline = String(matchedPlayer.mealPaymentMode || '').trim().toLowerCase() === 'offline';
-                    if (!isAlreadyPaid && !isOffline) {
-                        matchedPlayer.foodWilling = 'Yes';
-                        matchedPlayer.mealPaymentMode = 'Online';
-                        matchedPlayer.mealPaymentStatus = 'Paid';
-                        matchedPlayer.mealPaidAt = orderDoc.paidAt || new Date();
-                        matchedPlayer.mealCollectedBy = matchedPlayer.mealCollectedBy || adminActor;
-                        matchedPlayer.mealOrderId = orderDoc.orderId;
-                        matchedPlayer.mealPaymentId = orderDoc.paymentId || '';
-                        if (!matchedPlayer.mobileNo && ps.mobileNo) matchedPlayer.mobileNo = ps.mobileNo;
-                        if (!matchedPlayer.aiuId && ps.aiuId) matchedPlayer.aiuId = ps.aiuId;
-                        if (!matchedPlayer.mealTotalAmount && ps.actualAmount) matchedPlayer.mealTotalAmount = ps.actualAmount;
-                        regModified = true;
-                        updatedPlayers++;
-                        updatedDetails.push({
-                            type: 'player',
-                            playerName: matchedPlayer.playerName || '',
-                            aiuId: matchedPlayer.aiuId || '',
-                            universityName: reg.universityName || '',
-                            orderId: orderDoc.orderId,
-                            paymentId: orderDoc.paymentId || ''
-                        });
-                    }
-                } else {
-                    // Player paid online before Registration submit completed (e.g. Synced from AIU Roster)
-                    const normAiuClean = psAiu.replace(/[^A-Z0-9]/g, '');
-                    let mapping = null;
-                    if (normAiuClean) {
-                        mapping = await PlayerMapping.findOne({ normalizedAiuId: normAiuClean });
-                    }
-                    if (!mapping && psName && normUni) {
-                        const mappings = await PlayerMapping.find({ normalizedUniversityName: normUni });
-                        mapping = mappings.find(m => String(m.playerName || '').trim().toLowerCase() === psName) || null;
-                    }
-
-                    const arrDate = templatePlayer.arrivalDate || '';
-                    const depDate = templatePlayer.departureDate || '';
-                    const priced = calculateMealPlanPricing(templatePlayer.mealPlan || [], 'Yes', arrDate, depDate);
-
-                    reg.players.push({
-                        playerName: mapping?.playerName || ps.playerName || '',
-                        fideId: '',
-                        aiuId: mapping?.aiuId || ps.aiuId || '',
-                        mobileNo: ps.mobileNo || '',
-                        gender: 'Male',
-                        dob: mapping?.dob || '',
-                        foodWilling: 'Yes',
-                        mealPlan: priced.mealPlan || [],
-                        mealTotalAmount: ps.actualAmount || priced.totalAmount || 0,
-                        mealPaymentMode: 'Online',
-                        mealPaymentStatus: 'Paid',
-                        mealPaidAt: orderDoc.paidAt || new Date(),
-                        mealCollectedBy: adminActor,
-                        mealOrderId: orderDoc.orderId,
-                        mealPaymentId: orderDoc.paymentId || '',
-                        transportMode: templatePlayer.transportMode || 'Train',
-                        transportNumber: templatePlayer.transportNumber || '',
-                        arrivalDate: arrDate,
-                        arrivalTime: templatePlayer.arrivalTime || '',
-                        departureDate: depDate,
-                        departureTime: templatePlayer.departureTime || '',
-                        accommodation: templatePlayer.accommodation || 'Yes'
-                    });
-                    regModified = true;
-                    updatedPlayers++;
-
-                    if (mapping) {
-                        const addedPlayer = reg.players[reg.players.length - 1];
-                        mapping.registrationId = reg._id;
-                        mapping.syncedRegistrationPlayerId = addedPlayer._id;
-                        await mapping.save();
-                    }
-
-                    updatedDetails.push({
-                        type: 'player',
-                        playerName: mapping?.playerName || ps.playerName || '',
-                        aiuId: mapping?.aiuId || ps.aiuId || '',
-                        universityName: reg.universityName || '',
-                        orderId: orderDoc.orderId,
-                        paymentId: orderDoc.paymentId || ''
-                    });
-                }
-            }
-
-            if (regModified) {
-                await reg.save();
-            }
-            if (!orderDoc.registrationId) {
-                orderDoc.registrationId = reg._id;
-                await orderDoc.save();
-            }
-        }
+        updatedPlayers += step6Result.updatedPlayers;
+        updatedDetails.push(...step6Result.updatedDetails);
 
         if (updatedOrders > 0 || updatedPlayers > 0) {
             try {

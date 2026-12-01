@@ -1,6 +1,11 @@
 const mongoose = require('mongoose');
 const { FoodToken, generateSecureCode } = require('../models/FoodToken');
 const Registration = require('../models/Registration');
+const Payment = require('../models/Payment');
+const {
+    reconcilePaidPaymentDocsWithRegistrations,
+    findMatchingRegistrationPlayer
+} = require('./paymentController');
 const { MEAL_TYPES, EVENT_NAME, getTodayString, isMealTokenExpired, calculateMealPlanPricing } = require('../config/mealConfig');
 
 // Helper to safely get Socket.io instance
@@ -31,6 +36,17 @@ exports.getPeople = async (req, res) => {
         const mealDate = getTodayString();
         const searchRegex = new RegExp(escapeRegex(search), 'i');
 
+        // Reconcile any confirmed PAID Razorpay orders whose players are still Pending in Registration
+        try {
+            await reconcilePaidPaymentDocsWithRegistrations({
+                actor: 'Razorpay Online',
+                allowCreateMissingPlayer: false,
+                minAgeMsForUnlinked: 60000
+            });
+        } catch (syncErr) {
+            console.warn('FoodTokens getPeople payment reconciliation warning:', syncErr.message);
+        }
+
         const people = [];
 
         // 1. Search Registrations for participants who opted for meals (foodWilling === 'Yes')
@@ -45,7 +61,28 @@ exports.getPeople = async (req, res) => {
             'players.foodWilling': 'Yes'
         };
 
-        const registrations = await Registration.find(regFilter).sort({ universityName: 1 }).lean();
+        const [registrations, paidRazorpayOrders] = await Promise.all([
+            Registration.find(regFilter).sort({ universityName: 1 }).lean(),
+            Payment.find({ gateway: 'RAZORPAY', status: 'PAID', 'playersSummary.0': { $exists: true } })
+                .sort({ paidAt: -1, createdAt: -1 })
+                .lean()
+                .catch(() => [])
+        ]);
+
+        const paidOrdersByRegId = new Map();
+        const paidOrdersByUni = new Map();
+        for (const ord of (Array.isArray(paidRazorpayOrders) ? paidRazorpayOrders : [])) {
+            if (ord.registrationId) {
+                const key = String(ord.registrationId);
+                if (!paidOrdersByRegId.has(key)) paidOrdersByRegId.set(key, []);
+                paidOrdersByRegId.get(key).push(ord);
+            }
+            const uniKey = String(ord.universityName || '').trim().toLowerCase();
+            if (uniKey) {
+                if (!paidOrdersByUni.has(uniKey)) paidOrdersByUni.set(uniKey, []);
+                paidOrdersByUni.get(uniKey).push(ord);
+            }
+        }
 
         for (const reg of registrations) {
             // Determine team arrival and departure dates as fallback
@@ -56,6 +93,11 @@ exports.getPeople = async (req, res) => {
 
             // Process Players who opted for food ('Yes')
             if (Array.isArray(reg.players)) {
+                const candidateOrders = [
+                    ...(paidOrdersByRegId.get(String(reg._id)) || []),
+                    ...(paidOrdersByUni.get(String(reg.universityName || '').trim().toLowerCase()) || [])
+                ];
+
                 for (const player of reg.players) {
                     if (player.foodWilling !== 'Yes') continue;
                     if (!search || searchRegex.test(player.playerName) || searchRegex.test(player.mobileNo) || searchRegex.test(reg.universityName)) {
@@ -69,6 +111,53 @@ exports.getPeople = async (req, res) => {
                             (day.lunch !== false ? 1 : 0) +
                             (day.dinner !== false ? 1 : 0)
                         ), 0);
+
+                        const fullPlayerAmount = Number(player.mealTotalAmount) || priced.totalAmount;
+                        let resolvedPaymentMode = player.mealPaymentMode || '';
+                        let resolvedPaymentStatus = player.mealPaymentStatus || '';
+                        let resolvedPaidAmount = Number(player.mealPaidAmount || 0);
+                        let resolvedPaidKeys = Array.isArray(player.paidMealKeys) ? [...player.paidMealKeys] : [];
+                        let resolvedPaidAt = player.mealPaidAt || null;
+                        let resolvedCollectedBy = player.mealCollectedBy || '';
+
+                        if (String(resolvedPaymentStatus).trim().toLowerCase() === 'paid') {
+                            resolvedPaidAmount = resolvedPaidAmount || fullPlayerAmount;
+                        } else if (candidateOrders.length > 0) {
+                            const appliedOrders = new Set([
+                                ...(Array.isArray(player.mealOrderIds) ? player.mealOrderIds : []),
+                                ...(player.mealOrderId ? [player.mealOrderId] : [])
+                            ].filter(Boolean));
+
+                            const unappliedMatches = candidateOrders.filter(ord =>
+                                !appliedOrders.has(ord.orderId) &&
+                                (ord.playersSummary || []).some(ps => findMatchingRegistrationPlayer([player], ps))
+                            );
+                            if (unappliedMatches.length > 0) {
+                                const mergedKeys = new Set(resolvedPaidKeys);
+                                let addedAmt = 0;
+                                let isLegacyFull = false;
+                                for (const ord of unappliedMatches) {
+                                    const ps = (ord.playersSummary || []).find(entry => findMatchingRegistrationPlayer([player], entry));
+                                    const psKeys = Array.isArray(ps?.paidMealKeys) ? ps.paidMealKeys : [];
+                                    psKeys.forEach(k => mergedKeys.add(k));
+                                    const ordAmt = Number(ps?.actualAmount || 0);
+                                    addedAmt += ordAmt;
+                                    if (psKeys.length === 0 && (fullPlayerAmount <= 0 || ordAmt >= fullPlayerAmount)) {
+                                        isLegacyFull = true;
+                                    }
+                                    resolvedPaidAt = ord.paidAt || resolvedPaidAt;
+                                }
+                                resolvedPaidKeys = Array.from(mergedKeys);
+                                resolvedPaidAmount = isLegacyFull
+                                    ? (fullPlayerAmount || addedAmt)
+                                    : Math.min(fullPlayerAmount || (resolvedPaidAmount + addedAmt), resolvedPaidAmount + addedAmt);
+                                const coversFull = isLegacyFull || (fullPlayerAmount > 0 && resolvedPaidAmount >= fullPlayerAmount);
+                                resolvedPaymentMode = 'Online';
+                                resolvedPaymentStatus = coversFull ? 'Paid' : 'Partial';
+                                resolvedCollectedBy = resolvedCollectedBy || 'Razorpay Online';
+                            }
+                        }
+
                         people.push({
                             personType: 'PLAYER',
                             personRef: player._id,
@@ -82,11 +171,13 @@ exports.getPeople = async (req, res) => {
                             foodWilling: player.foodWilling,
                             mealPlan: priced.mealPlan,
                             optedMealsCount,
-                            mealTotalAmount: Number(player.mealTotalAmount) || priced.totalAmount,
-                            mealPaymentMode: player.mealPaymentMode || '',
-                            mealPaymentStatus: player.mealPaymentStatus || '',
-                            mealPaidAt: player.mealPaidAt || null,
-                            mealCollectedBy: player.mealCollectedBy || '',
+                            mealTotalAmount: fullPlayerAmount,
+                            mealPaidAmount: resolvedPaidAmount,
+                            paidMealKeys: resolvedPaidKeys,
+                            mealPaymentMode: resolvedPaymentMode,
+                            mealPaymentStatus: resolvedPaymentStatus,
+                            mealPaidAt: resolvedPaidAt,
+                            mealCollectedBy: resolvedCollectedBy,
                             arrivalDate: effArrival,
                             arrivalTime: player.arrivalTime || '',
                             departureDate: rawDeparture,
@@ -1387,9 +1478,32 @@ exports.updatePlayerDeparture = async (req, res) => {
  * POST /api/food-tokens/confirm-payment
  * POST /api/food-tokens/confirm-offline-payment (legacy alias)
  */
+const getMealSelectionKeyPrice = (key) => {
+    const mealLower = String(key || '').split('_').pop().trim().toLowerCase();
+    if (mealLower === 'breakfast') return 50;
+    if (mealLower === 'lunch' || mealLower === 'dinner') return 100;
+    return 0;
+};
+
+const toMealSelectionKey = (item) => {
+    if (!item) return '';
+    if (typeof item === 'string') return item.trim();
+    if (item.mealDate && item.mealType) return `${String(item.mealDate).trim()}_${String(item.mealType).trim()}`;
+    return '';
+};
+
 exports.confirmPayment = async (req, res) => {
     try {
-        const { registrationId, personRef, personRefs, paymentMode = 'Offline', orderId, paymentId } = req.body;
+        const {
+            registrationId,
+            personRef,
+            personRefs,
+            paymentMode = 'Offline',
+            orderId,
+            paymentId,
+            paidSelections = null,
+            selectionsByPerson = null
+        } = req.body;
         const targetRefs = Array.isArray(personRefs) && personRefs.length > 0
             ? personRefs
             : (personRef ? [personRef] : []);
@@ -1417,24 +1531,90 @@ exports.confirmPayment = async (req, res) => {
         const collector = (req.user && (req.user.username || req.user.name)) || 'Admin';
         let updatedCount = 0;
         let lastPlayer = null;
+        const updatedPeople = [];
 
         for (const reg of registrations) {
             let modified = false;
             for (const player of (reg.players || [])) {
                 if (stringRefs.includes(String(player._id))) {
+                    const pricedFull = calculateMealPlanPricing(
+                        player.mealPlan,
+                        player.foodWilling || 'Yes',
+                        player.arrivalDate,
+                        player.departureDate
+                    );
+                    const fullAmount = Number(player.mealTotalAmount) || pricedFull.totalAmount || 0;
+                    if (!player.mealTotalAmount && fullAmount > 0) {
+                        player.mealTotalAmount = fullAmount;
+                    }
+
+                    const rawSel = (selectionsByPerson && selectionsByPerson[String(player._id)])
+                        || paidSelections;
+                    const normalizedKeys = Array.isArray(rawSel)
+                        ? rawSel.map(toMealSelectionKey).filter(Boolean)
+                        : [];
+
+                    if (normalizedKeys.length > 0) {
+                        const existingKeys = new Set(Array.isArray(player.paidMealKeys) ? player.paidMealKeys : []);
+                        let addedAmt = 0;
+                        for (const key of normalizedKeys) {
+                            if (!existingKeys.has(key)) {
+                                existingKeys.add(key);
+                                addedAmt += getMealSelectionKeyPrice(key);
+                            }
+                        }
+                        player.paidMealKeys = Array.from(existingKeys);
+                        const prevPaid = Number(player.mealPaidAmount || 0);
+                        const nextPaid = fullAmount > 0
+                            ? Math.min(fullAmount, prevPaid + addedAmt)
+                            : (prevPaid + addedAmt);
+                        const coversFull = fullAmount <= 0 || nextPaid >= fullAmount;
+                        player.mealPaidAmount = coversFull ? (fullAmount || nextPaid) : nextPaid;
+                        player.mealPaymentStatus = coversFull ? 'Paid' : 'Partial';
+                    } else {
+                        player.mealPaidAmount = fullAmount;
+                        player.mealPaymentStatus = 'Paid';
+                    }
+
                     player.mealPaymentMode = paymentMode;
-                    player.mealPaymentStatus = 'Paid';
                     player.mealPaidAt = new Date();
                     player.mealCollectedBy = collector;
-                    if (orderId) player.mealOrderId = orderId;
+                    if (orderId) {
+                        player.mealOrderId = orderId;
+                        const prevOrders = Array.isArray(player.mealOrderIds) ? player.mealOrderIds : [];
+                        if (!prevOrders.includes(orderId)) {
+                            player.mealOrderIds = [...prevOrders, orderId];
+                        }
+                    }
                     if (paymentId) player.mealPaymentId = paymentId;
                     modified = true;
                     updatedCount++;
                     lastPlayer = player;
+                    updatedPeople.push({
+                        personRef: player._id,
+                        mealPaymentMode: player.mealPaymentMode,
+                        mealPaymentStatus: player.mealPaymentStatus,
+                        mealPaidAmount: player.mealPaidAmount || 0,
+                        paidMealKeys: Array.isArray(player.paidMealKeys) ? player.paidMealKeys : [],
+                        mealPaidAt: player.mealPaidAt,
+                        mealCollectedBy: player.mealCollectedBy,
+                        mealTotalAmount: player.mealTotalAmount || 0
+                    });
                 }
             }
             if (modified) {
                 await reg.save();
+            }
+        }
+
+        if (paymentMode === 'Online' && orderId && registrations.length === 1) {
+            try {
+                await Payment.updateOne(
+                    { orderId: String(orderId).trim(), registrationId: null },
+                    { $set: { registrationId: registrations[0]._id } }
+                );
+            } catch (linkErr) {
+                console.warn('Could not link Payment orderId to Registration:', linkErr.message);
             }
         }
 
@@ -1443,9 +1623,12 @@ exports.confirmPayment = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: `${paymentMode} meal payment confirmed for ${updatedCount} participant(s).`,
+            updatedPeople,
             payment: lastPlayer ? {
                 mealPaymentMode: lastPlayer.mealPaymentMode,
                 mealPaymentStatus: lastPlayer.mealPaymentStatus,
+                mealPaidAmount: lastPlayer.mealPaidAmount || 0,
+                paidMealKeys: Array.isArray(lastPlayer.paidMealKeys) ? lastPlayer.paidMealKeys : [],
                 mealPaidAt: lastPlayer.mealPaidAt,
                 mealCollectedBy: lastPlayer.mealCollectedBy,
                 mealTotalAmount: lastPlayer.mealTotalAmount || 0

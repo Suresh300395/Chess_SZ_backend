@@ -31,7 +31,8 @@ const paymentSchema = new mongoose.Schema({
         aiuId: { type: String, default: '' },
         mobileNo: { type: String, default: '' },
         actualAmount: { type: Number, default: 0 },
-        mealDaysCount: { type: Number, default: 0 }
+        mealDaysCount: { type: Number, default: 0 },
+        paidMealKeys: [{ type: String }]
     }],
     actualAmount: {
         type: Number,

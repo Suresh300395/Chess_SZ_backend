@@ -16,6 +16,9 @@ const playerSchema = new mongoose.Schema({
         amount: { type: Number, default: 0 }
     }],
     mealTotalAmount: { type: Number, default: 0 },
+    mealPaidAmount: { type: Number, default: 0 },
+    paidMealKeys: [{ type: String }],
+    mealOrderIds: [{ type: String }],
     mealPaymentMode: { type: String, default: '' },
     mealPaymentStatus: { type: String, default: '' },
     mealPaidAt: { type: Date, default: null },
