@@ -4,9 +4,11 @@ const mongoose = require('mongoose');
 
 const Payment = require('../models/Payment');
 const Registration = require('../models/Registration');
+const User = require('../models/User');
 const { FoodToken } = require('../models/FoodToken');
 const paymentController = require('../controllers/paymentController');
 const foodTokenController = require('../controllers/foodTokenController');
+const authController = require('../controllers/authController');
 
 const createChainableQuery = (result) => {
     const query = {
@@ -39,6 +41,7 @@ describe('Payment -> FoodTokens synchronization', () => {
         regFind: Registration.find,
         regFindById: Registration.findById,
         regFindOne: Registration.findOne,
+        userFindById: User.findById,
         tokenFind: FoodToken.find,
         fetch: global.fetch,
         rpKeyId: process.env.RAZORPAY_KEY_ID,
@@ -51,6 +54,7 @@ describe('Payment -> FoodTokens synchronization', () => {
         Registration.find = originals.regFind;
         Registration.findById = originals.regFindById;
         Registration.findOne = originals.regFindOne;
+        User.findById = originals.userFindById;
         FoodToken.find = originals.tokenFind;
         global.fetch = originals.fetch;
     });
@@ -61,6 +65,7 @@ describe('Payment -> FoodTokens synchronization', () => {
         Registration.find = originals.regFind;
         Registration.findById = originals.regFindById;
         Registration.findOne = originals.regFindOne;
+        User.findById = originals.userFindById;
         FoodToken.find = originals.tokenFind;
         global.fetch = originals.fetch;
         process.env.RAZORPAY_KEY_ID = originals.rpKeyId;
@@ -448,5 +453,86 @@ describe('Payment -> FoodTokens synchronization', () => {
         // Abandoned order must remain CREATED with empty paymentId
         assert.equal(abandonedOrder.status, 'CREATED');
         assert.equal(abandonedOrder.paymentId, '');
+    });
+
+    test('authController.getDashboard returns team Caution Deposit and PAID team Food Token payments for Coach login', async () => {
+        const regId = new mongoose.Types.ObjectId();
+        const coachId = new mongoose.Types.ObjectId();
+        const userId = new mongoose.Types.ObjectId();
+
+        User.findById = () => createChainableQuery({
+            _id: userId,
+            name: 'Ramannagari chandrasekara',
+            username: '9346771191',
+            mobile: '9346771191',
+            role: 'coach',
+            participantType: 'coach',
+            registrationId: regId,
+            participantId: coachId,
+            save: async () => ({})
+        });
+
+        Registration.findById = () => createChainableQuery({
+            _id: regId,
+            universityName: 'Jawaharlal Nehru Technological University , Anantapur',
+            cautionDeposit: {
+                paid: true,
+                amount: 2000,
+                receiptNo: 'CD-183661',
+                paymentMode: 'Cash',
+                refundStatus: 'Refund Pending',
+                collectedBy: 'admin_accom',
+                paidBy: { name: 'AVVARI UDAY KUMAR', role: 'Player', phone: '6300219563', roomNumber: '226' }
+            },
+            players: [
+                {
+                    _id: new mongoose.Types.ObjectId(),
+                    playerName: 'AVVARI UDAY KUMAR',
+                    foodWilling: 'Yes',
+                    mealTotalAmount: 250,
+                    mealPaymentMode: 'Online',
+                    mealPaymentStatus: 'Paid'
+                }
+            ],
+            coaches: [
+                {
+                    _id: coachId,
+                    role: 'Coach',
+                    name: 'Ramannagari chandrasekara',
+                    mobileNo: '9346771191',
+                    accommodation: 'Yes',
+                    cautionDeposit: { paid: false, amount: 0, refundStatus: 'N/A' }
+                }
+            ]
+        });
+
+        FoodToken.find = () => createChainableQuery([]);
+        Payment.find = () => createChainableQuery([
+            {
+                orderId: 'order_U6ceibXP2zkeeQ',
+                paymentId: 'pay_U6cfCZ3t3nms5y',
+                status: 'PAID',
+                gateway: 'RAZORPAY',
+                actualAmount: 1500,
+                chargedAmount: 1500,
+                paidAt: new Date('2026-12-01T02:47:05.742Z'),
+                playersSummary: Array.from({ length: 6 }, (_, i) => ({ playerName: `Player ${i + 1}`, actualAmount: 250 }))
+            }
+        ]);
+
+        const req = { user: { id: userId }, protocol: 'https', get: () => 'example.com' };
+        const res = createMockRes();
+        await authController.getDashboard(req, res);
+
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.userType, 'coach');
+        assert.equal(res.body.cautionDeposit.paid, true);
+        assert.equal(res.body.cautionDeposit.amount, 2000);
+        assert.equal(res.body.cautionDeposit.receiptNo, 'CD-183661');
+        assert.equal(res.body.mealPayment.paid, true);
+        assert.equal(res.body.mealPayment.amount, 1500);
+        assert.equal(res.body.mealPayment.mode, 'Online');
+        assert.equal(res.body.mealPayment.orderId, 'order_U6ceibXP2zkeeQ');
+        assert.equal(res.body.mealPayment.paymentId, 'pay_U6cfCZ3t3nms5y');
     });
 });

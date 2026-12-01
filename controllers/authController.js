@@ -271,21 +271,39 @@ exports.getDashboard = async (req, res) => {
         };
 
         if (isCoach) {
-            const coachDeposit = participant?.cautionDeposit;
+            const coachDeposit = participant?.cautionDeposit?.paid
+                ? participant.cautionDeposit
+                : (reg?.cautionDeposit?.paid ? reg.cautionDeposit : null);
+
             if (coachDeposit && coachDeposit.paid) {
+                const payerName = String(coachDeposit.paidBy?.name || coachDeposit.paidByName || '').trim().toLowerCase();
+                const payerPhone = String(coachDeposit.paidBy?.phone || '').trim();
+                const payerPersonId = String(coachDeposit.paidBy?.personId || '').trim();
+                const currentName = String(participant?.name || user.name || '').trim().toLowerCase();
+                const currentPhone = String(participant?.mobileNo || user.mobile || user.username || '').trim();
+                const currentPersonId = String(participant?._id || '').trim();
+
+                const isPayer = Boolean(
+                    participant?.cautionDeposit?.paid ||
+                    (payerPersonId && (payerPersonId === currentPersonId || payerPersonId === String(user._id))) ||
+                    (payerPhone && currentPhone && (payerPhone === currentPhone || (payerPhone.length >= 10 && currentPhone.length >= 10 && payerPhone.slice(-10) === currentPhone.slice(-10)))) ||
+                    (payerName && currentName && payerName === currentName)
+                );
+
                 cautionDepositData = {
                     amount: Number(coachDeposit.amount) || 0,
                     paid: true,
-                    isPayer: true,
+                    isPayer,
                     refundStatus: coachDeposit.refundStatus || 'Refund Pending',
-                    paidBy: coachDeposit.paidBy?.name || participant?.name || user.name || 'Coach',
+                    paidBy: coachDeposit.paidBy?.name || coachDeposit.paidByName || participant?.name || user.name || 'Representative',
                     paidByRole: coachDeposit.paidBy?.role || participant?.role || 'Coach',
                     paidByPhone: coachDeposit.paidBy?.phone || participant?.mobileNo || user.mobile || '',
                     receiptNo: coachDeposit.receiptNo || '',
                     paymentMode: coachDeposit.paymentMode || 'Cash',
-                    roomNumber: participant?.roomAllocation?.roomNumber || '',
-                    building: participant?.roomAllocation?.building || '',
+                    roomNumber: coachDeposit.paidBy?.roomNumber || participant?.roomAllocation?.roomNumber || mappedAcc?.roomNumber || '',
+                    building: participant?.roomAllocation?.building || mappedAcc?.building || '',
                     universityName: reg?.universityName || participant?.university || '',
+                    collectedBy: coachDeposit.collectedBy || '',
                     paidAt: coachDeposit.paidAt
                 };
             }
@@ -325,40 +343,133 @@ exports.getDashboard = async (req, res) => {
         }
 
         const Payment = require('../models/Payment');
-        let onlinePaymentDoc = null;
-        if (participant?.mealOrderId) {
-            onlinePaymentDoc = await Payment.findOne({ orderId: participant.mealOrderId }).lean();
-        } else if (reg?.universityName) {
-            onlinePaymentDoc = await Payment.findOne({
-                universityName: reg.universityName,
-                status: 'PAID',
-                'playersSummary.playerName': participant?.playerName || participant?.name
-            }).sort({ createdAt: -1 }).lean();
+        let mealPaymentData;
+
+        if (isCoach) {
+            const orConditions = [];
+            if (reg?._id) orConditions.push({ registrationId: reg._id });
+            if (reg?.universityName) orConditions.push({ universityName: reg.universityName });
+
+            const teamPaidOrders = orConditions.length > 0
+                ? await Payment.find({
+                    gateway: 'RAZORPAY',
+                    status: 'PAID',
+                    $or: orConditions
+                }).sort({ paidAt: -1, createdAt: -1 }).lean()
+                : [];
+
+            const regPlayers = Array.isArray(reg?.players) ? reg.players : [];
+            const onlineOrdersTotal = teamPaidOrders.reduce(
+                (sum, ord) => sum + (Number(ord.actualAmount) || Number(ord.chargedAmount) || 0),
+                0
+            );
+            const offlinePaidPlayers = regPlayers.filter(p => {
+                const modeLower = String(p.mealPaymentMode || '').trim().toLowerCase();
+                const statusLower = String(p.mealPaymentStatus || '').trim().toLowerCase();
+                return modeLower === 'offline' && (statusLower === 'paid' || Number(p.mealPaidAmount || 0) > 0);
+            });
+            const offlinePaidTotal = offlinePaidPlayers.reduce((sum, p) => {
+                const statusLower = String(p.mealPaymentStatus || '').trim().toLowerCase();
+                return sum + (statusLower === 'paid' ? (Number(p.mealTotalAmount) || Number(p.mealPaidAmount) || 0) : Number(p.mealPaidAmount || 0));
+            }, 0);
+
+            // Fallback if players were synced as Online/Paid without a linked Payment doc
+            const onlinePaidPlayersFallback = teamPaidOrders.length === 0
+                ? regPlayers.filter(p => String(p.mealPaymentStatus || '').trim().toLowerCase() === 'paid')
+                : [];
+            const fallbackOnlineTotal = onlinePaidPlayersFallback.reduce(
+                (sum, p) => sum + (Number(p.mealTotalAmount) || Number(p.mealPaidAmount) || 0),
+                0
+            );
+
+            const totalCoachTeamMealPaid = onlineOrdersTotal + offlinePaidTotal + fallbackOnlineTotal;
+            const latestOrder = teamPaidOrders[0] || null;
+            const isTeamMealPaid = totalCoachTeamMealPaid > 0 || teamPaidOrders.length > 0 || offlinePaidPlayers.length > 0 || onlinePaidPlayersFallback.length > 0;
+
+            const paidPlayersCount = Math.max(
+                teamPaidOrders.reduce((max, o) => Math.max(max, (o.playersSummary || []).length), 0),
+                offlinePaidPlayers.length + onlinePaidPlayersFallback.length
+            );
+            const totalOptedMealsCount = regPlayers.reduce((sum, p) => {
+                const isPlayerPaid = String(p.mealPaymentStatus || '').trim().toLowerCase() === 'paid' || Number(p.mealPaidAmount || 0) > 0;
+                if (!isPlayerPaid && teamPaidOrders.length === 0) return sum;
+                const planCount = Array.isArray(p.mealPlan)
+                    ? p.mealPlan.reduce((acc, d) => acc + (d.breakfast ? 1 : 0) + (d.lunch ? 1 : 0) + (d.dinner ? 1 : 0), 0)
+                    : 0;
+                return sum + planCount;
+            }, 0) || userFoodTokens.length;
+
+            const orderIdVal = latestOrder?.orderId || '';
+            const paymentIdVal = latestOrder?.paymentId || '';
+            const latestOffline = offlinePaidPlayers[0] || onlinePaidPlayersFallback[0] || null;
+            const receiptNoVal = paymentIdVal
+                ? `FT-${paymentIdVal.replace(/^pay_/, '').slice(-8).toUpperCase()}`
+                : (orderIdVal
+                    ? `FT-${orderIdVal.replace(/^order_/, '').slice(-8).toUpperCase()}`
+                    : (latestOffline?._id ? `FT-${latestOffline._id.toString().slice(-6).toUpperCase()}` : 'FT-TEAM'));
+
+            mealPaymentData = {
+                foodWilling: isTeamMealPaid ? 'Yes' : (participant?.foodWilling || 'No'),
+                paid: isTeamMealPaid,
+                status: isTeamMealPaid ? 'Paid' : 'Not Paid',
+                mode: (teamPaidOrders.length > 0 || onlinePaidPlayersFallback.length > 0) ? 'Online' : (isTeamMealPaid ? 'Offline' : ''),
+                amount: totalCoachTeamMealPaid,
+                paidAt: latestOrder?.paidAt || latestOffline?.mealPaidAt || null,
+                collectedBy: teamPaidOrders.length > 0
+                    ? 'Razorpay Gateway'
+                    : (latestOffline?.mealCollectedBy || 'Desk Coordinator'),
+                orderId: orderIdVal,
+                paymentId: paymentIdVal,
+                receiptNo: isTeamMealPaid ? receiptNoVal : '',
+                universityName: reg?.universityName || participant?.university || '',
+                playerName: paidPlayersCount > 0
+                    ? `${reg?.universityName || 'Team'} (${paidPlayersCount} ${paidPlayersCount === 1 ? 'Player' : 'Players'})`
+                    : (participant?.name || user.name || 'Coach'),
+                mobileNo: participant?.mobileNo || user.mobile || '',
+                optedMealsCount: totalOptedMealsCount
+            };
+        } else {
+            let onlinePaymentDoc = null;
+            if (participant?.mealOrderId) {
+                onlinePaymentDoc = await Payment.findOne({ orderId: participant.mealOrderId, status: 'PAID' }).lean();
+            } else if (reg?.universityName && (participant?.playerName || participant?.name)) {
+                onlinePaymentDoc = await Payment.findOne({
+                    universityName: reg.universityName,
+                    status: 'PAID',
+                    'playersSummary.playerName': participant.playerName || participant.name
+                }).sort({ createdAt: -1 }).lean();
+            }
+
+            const matchedPs = onlinePaymentDoc && Array.isArray(onlinePaymentDoc.playersSummary)
+                ? onlinePaymentDoc.playersSummary.find(ps =>
+                    String(ps.playerName || '').trim().toLowerCase() === String(participant?.playerName || participant?.name || '').trim().toLowerCase()
+                )
+                : null;
+
+            const isMealPaid = String(participant?.mealPaymentStatus || '').toLowerCase() === 'paid' || Boolean(onlinePaymentDoc);
+            const mealMode = onlinePaymentDoc ? 'Online' : (participant?.mealPaymentMode || (isMealPaid ? 'Offline' : ''));
+            const mealAmount = Number(participant?.mealTotalAmount || matchedPs?.actualAmount || onlinePaymentDoc?.actualAmount || 0);
+            const orderIdVal = participant?.mealOrderId || onlinePaymentDoc?.orderId || '';
+            const paymentIdVal = participant?.mealPaymentId || onlinePaymentDoc?.paymentId || '';
+            const receiptNoVal = participant?.mealReceiptNo || (paymentIdVal ? `FT-${paymentIdVal.replace(/^pay_/, '').slice(-8).toUpperCase()}` : (orderIdVal ? `FT-${orderIdVal.replace(/^order_/, '').slice(-8).toUpperCase()}` : (participant?._id ? `FT-${participant._id.toString().slice(-6).toUpperCase()}` : 'FT-MANUAL')));
+
+            mealPaymentData = {
+                foodWilling: participant?.foodWilling || 'No',
+                paid: isMealPaid,
+                status: isMealPaid ? 'Paid' : (participant?.foodWilling === 'Yes' ? 'Pending' : 'Not Opted'),
+                mode: mealMode,
+                amount: mealAmount,
+                paidAt: participant?.mealPaidAt || onlinePaymentDoc?.paidAt || null,
+                collectedBy: participant?.mealCollectedBy || (onlinePaymentDoc ? 'Razorpay Gateway' : 'Desk Coordinator'),
+                orderId: orderIdVal,
+                paymentId: paymentIdVal,
+                receiptNo: receiptNoVal,
+                universityName: reg?.universityName || participant?.university || '',
+                playerName: participant?.playerName || participant?.name || user.name || 'Participant',
+                mobileNo: participant?.mobileNo || user.mobile || '',
+                optedMealsCount: (participant?.mealPlan || []).reduce((acc, d) => acc + (d.breakfast ? 1 : 0) + (d.lunch ? 1 : 0) + (d.dinner ? 1 : 0), 0) || userFoodTokens.length
+            };
         }
-
-        const isMealPaid = String(participant?.mealPaymentStatus || '').toLowerCase() === 'paid' || Boolean(onlinePaymentDoc);
-        const mealMode = onlinePaymentDoc ? 'Online' : (participant?.mealPaymentMode || (isMealPaid ? 'Offline' : ''));
-        const mealAmount = Number(participant?.mealTotalAmount || onlinePaymentDoc?.actualAmount || 0);
-        const orderIdVal = participant?.mealOrderId || onlinePaymentDoc?.orderId || '';
-        const paymentIdVal = participant?.mealPaymentId || onlinePaymentDoc?.paymentId || '';
-        const receiptNoVal = participant?.mealReceiptNo || (paymentIdVal ? `FT-${paymentIdVal.replace(/^pay_/, '').slice(-8).toUpperCase()}` : (orderIdVal ? `FT-${orderIdVal.replace(/^order_/, '').slice(-8).toUpperCase()}` : (participant?._id ? `FT-${participant._id.toString().slice(-6).toUpperCase()}` : 'FT-MANUAL')));
-
-        const mealPaymentData = {
-            foodWilling: participant?.foodWilling || 'No',
-            paid: isMealPaid,
-            status: isMealPaid ? 'Paid' : (participant?.foodWilling === 'Yes' ? 'Pending' : 'Not Opted'),
-            mode: mealMode,
-            amount: mealAmount,
-            paidAt: participant?.mealPaidAt || onlinePaymentDoc?.paidAt || null,
-            collectedBy: participant?.mealCollectedBy || (onlinePaymentDoc ? 'Razorpay Gateway' : 'Desk Coordinator'),
-            orderId: orderIdVal,
-            paymentId: paymentIdVal,
-            receiptNo: receiptNoVal,
-            universityName: reg?.universityName || participant?.university || '',
-            playerName: participant?.playerName || participant?.name || user.name || 'Participant',
-            mobileNo: participant?.mobileNo || user.mobile || '',
-            optedMealsCount: (participant?.mealPlan || []).reduce((acc, d) => acc + (d.breakfast ? 1 : 0) + (d.lunch ? 1 : 0) + (d.dinner ? 1 : 0), 0) || userFoodTokens.length
-        };
 
         res.status(200).json({
             name: user.name || user.username,
