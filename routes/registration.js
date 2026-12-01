@@ -24,6 +24,114 @@ const registrationLimiter = rateLimit({
     message: { error: 'Too many registration requests. Please try again later.' }
 });
 
+const normAiuKey = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+/**
+ * Resolves online Razorpay payment verification for a list of Online-opted player objects/patches.
+ * Players already covered by a prior PAID Payment record (matched by mealOrderId/paymentId or aiuId)
+ * are reconciled automatically without requiring a second payment in the current request.
+ */
+const resolveOnlinePaymentForSubmission = async (onlineTargets = [], onlinePayment = null) => {
+    const activeTargets = onlineTargets.filter(
+        t => t && t.mealPaymentMode === 'Online' && Number(t.mealTotalAmount || 0) > 0
+    );
+    if (activeTargets.length === 0) {
+        return { verifiedCurrentPayment: null, prepaidPaymentsToLink: [] };
+    }
+
+    const paidDocs = await Payment.find({
+        status: 'PAID',
+        signatureVerified: true
+    }).sort({ paidAt: -1 });
+
+    const paidByAiu = new Map();
+    const paidByOrder = new Map();
+    for (const pd of paidDocs) {
+        if (pd.orderId) paidByOrder.set(pd.orderId, pd);
+        for (const ps of (pd.playersSummary || [])) {
+            const k = normAiuKey(ps?.aiuId);
+            if (k && !paidByAiu.has(k)) {
+                paidByAiu.set(k, pd);
+            }
+        }
+    }
+
+    const unpaidTargets = [];
+    const prepaidPaymentsToLink = [];
+    const seenLinkIds = new Set();
+
+    for (const target of activeTargets) {
+        let matchedPrepaid = null;
+        if (target.mealOrderId && paidByOrder.has(String(target.mealOrderId).trim())) {
+            matchedPrepaid = paidByOrder.get(String(target.mealOrderId).trim());
+        } else {
+            const k = normAiuKey(target.aiuId);
+            if (k && paidByAiu.has(k)) {
+                matchedPrepaid = paidByAiu.get(k);
+            }
+        }
+
+        // If the current submission explicitly carries a matching onlinePayment orderId, verify it via current flow
+        if (
+            matchedPrepaid &&
+            onlinePayment?.orderId &&
+            matchedPrepaid.orderId === String(onlinePayment.orderId).trim()
+        ) {
+            unpaidTargets.push(target);
+            continue;
+        }
+
+        if (matchedPrepaid) {
+            target.mealPaidAt = matchedPrepaid.paidAt || new Date();
+            target.mealCollectedBy = 'Razorpay Online';
+            target.mealPaymentStatus = 'Paid';
+            if (!matchedPrepaid.registrationId && !seenLinkIds.has(String(matchedPrepaid._id))) {
+                seenLinkIds.add(String(matchedPrepaid._id));
+                prepaidPaymentsToLink.push(matchedPrepaid);
+            }
+        } else {
+            unpaidTargets.push(target);
+        }
+    }
+
+    const remainingAmount = unpaidTargets.reduce((sum, t) => sum + Number(t.mealTotalAmount || 0), 0);
+    let verifiedCurrentPayment = null;
+
+    if (remainingAmount > 0) {
+        if (!onlinePayment?.orderId || !onlinePayment?.paymentId) {
+            return {
+                errorStatus: 400,
+                errorMessage: 'Online payment verification details are required.'
+            };
+        }
+        verifiedCurrentPayment = await Payment.findOne({
+            orderId: String(onlinePayment.orderId).trim(),
+            paymentId: String(onlinePayment.paymentId).trim(),
+            status: 'PAID',
+            signatureVerified: true,
+            registrationId: null
+        });
+        if (!verifiedCurrentPayment) {
+            return {
+                errorStatus: 400,
+                errorMessage: 'Online payment could not be verified. Please complete payment before submitting.'
+            };
+        }
+        if (Number(verifiedCurrentPayment.actualAmount) !== Number(remainingAmount)) {
+            return {
+                errorStatus: 400,
+                errorMessage: 'Paid meal amount does not match registration meal total.'
+            };
+        }
+        unpaidTargets.forEach(t => {
+            t.mealPaidAt = verifiedCurrentPayment.paidAt || new Date();
+            t.mealCollectedBy = 'Razorpay Online';
+        });
+    }
+
+    return { verifiedCurrentPayment, prepaidPaymentsToLink };
+};
+
 const searchLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 120,
@@ -837,45 +945,27 @@ router.post('/', registrationLimiter, async (req, res) => {
             }));
 
             // Validate online Razorpay payment if any player opted for Online mode
-            const onlineAmountInCaseA =
-                existingPlayerUpdates.reduce((sum, item) => (
-                    sum + (item.patch.mealPaymentMode === 'Online' ? Number(item.patch.mealTotalAmount || 0) : 0)
-                ), 0) +
-                playersToPush.reduce((sum, p) => (
-                    sum + (p.mealPaymentMode === 'Online' ? Number(p.mealTotalAmount || 0) : 0)
-                ), 0);
+            const onlineTargetsCaseA = [
+                ...existingPlayerUpdates.map(item => ({
+                    ...item.patch,
+                    aiuId: item.patch.aiuId || item.dbPlayer.aiuId || '',
+                    _targetRef: item.patch
+                })),
+                ...playersToPush.map(p => ({
+                    ...p,
+                    _targetRef: p
+                }))
+            ].filter(t => t.mealPaymentMode === 'Online' && Number(t.mealTotalAmount || 0) > 0);
 
-            let verifiedOnlinePaymentCaseA = null;
-            if (onlineAmountInCaseA > 0) {
-                if (!onlinePayment?.orderId || !onlinePayment?.paymentId) {
-                    return res.status(400).json({ error: 'Online payment verification details are required.' });
-                }
-                verifiedOnlinePaymentCaseA = await Payment.findOne({
-                    orderId: String(onlinePayment.orderId).trim(),
-                    paymentId: String(onlinePayment.paymentId).trim(),
-                    status: 'PAID',
-                    signatureVerified: true,
-                    registrationId: null
-                });
-                if (!verifiedOnlinePaymentCaseA) {
-                    return res.status(400).json({ error: 'Online payment could not be verified. Please complete payment before submitting.' });
-                }
-                if (Number(verifiedOnlinePaymentCaseA.actualAmount) !== Number(onlineAmountInCaseA)) {
-                    return res.status(400).json({ error: 'Paid meal amount does not match registration meal total.' });
-                }
-                existingPlayerUpdates.forEach(item => {
-                    if (item.patch.mealPaymentMode === 'Online') {
-                        item.patch.mealPaidAt = verifiedOnlinePaymentCaseA.paidAt || new Date();
-                        item.patch.mealCollectedBy = 'Razorpay Online';
-                    }
-                });
-                playersToPush.forEach(p => {
-                    if (p.mealPaymentMode === 'Online') {
-                        p.mealPaidAt = verifiedOnlinePaymentCaseA.paidAt || new Date();
-                        p.mealCollectedBy = 'Razorpay Online';
-                    }
-                });
+            const onlineResolutionCaseA = await resolveOnlinePaymentForSubmission(
+                onlineTargetsCaseA.map(t => t._targetRef),
+                onlinePayment
+            );
+            if (onlineResolutionCaseA.errorStatus) {
+                return res.status(onlineResolutionCaseA.errorStatus).json({ error: onlineResolutionCaseA.errorMessage });
             }
+            const verifiedOnlinePaymentCaseA = onlineResolutionCaseA.verifiedCurrentPayment;
+            const prepaidPaymentsToLinkCaseA = onlineResolutionCaseA.prepaidPaymentsToLink || [];
 
             // Apply patches to existing university & existing players with newly filled fields
             if (willUpdateTeamContact) existingUniversity.universityContact = incomingUniContact;
@@ -897,6 +987,10 @@ router.post('/', registrationLimiter, async (req, res) => {
             if (verifiedOnlinePaymentCaseA) {
                 verifiedOnlinePaymentCaseA.registrationId = updatedRegistration._id;
                 await verifiedOnlinePaymentCaseA.save();
+            }
+            for (const preDoc of prepaidPaymentsToLinkCaseA) {
+                preDoc.registrationId = updatedRegistration._id;
+                await preDoc.save();
             }
 
             // Create accounts ONLY for participants who filled Mobile Number, Food (Yes/No), Travel, and Accommodation
@@ -1215,35 +1309,12 @@ router.post('/', registrationLimiter, async (req, res) => {
             });
         }
 
-        const onlineAmountInCaseC = mappedNewPlayers.reduce((sum, p) => (
-            sum + (p.mealPaymentMode === 'Online' ? Number(p.mealTotalAmount || 0) : 0)
-        ), 0);
-
-        let verifiedOnlinePaymentCaseC = null;
-        if (onlineAmountInCaseC > 0) {
-            if (!onlinePayment?.orderId || !onlinePayment?.paymentId) {
-                return res.status(400).json({ error: 'Online payment verification details are required.' });
-            }
-            verifiedOnlinePaymentCaseC = await Payment.findOne({
-                orderId: String(onlinePayment.orderId).trim(),
-                paymentId: String(onlinePayment.paymentId).trim(),
-                status: 'PAID',
-                signatureVerified: true,
-                registrationId: null
-            });
-            if (!verifiedOnlinePaymentCaseC) {
-                return res.status(400).json({ error: 'Online payment could not be verified. Please complete payment before submitting.' });
-            }
-            if (Number(verifiedOnlinePaymentCaseC.actualAmount) !== Number(onlineAmountInCaseC)) {
-                return res.status(400).json({ error: 'Paid meal amount does not match registration meal total.' });
-            }
-            mappedNewPlayers.forEach(p => {
-                if (p.mealPaymentMode === 'Online') {
-                    p.mealPaidAt = verifiedOnlinePaymentCaseC.paidAt || new Date();
-                    p.mealCollectedBy = 'Razorpay Online';
-                }
-            });
+        const onlineResolutionCaseC = await resolveOnlinePaymentForSubmission(mappedNewPlayers, onlinePayment);
+        if (onlineResolutionCaseC.errorStatus) {
+            return res.status(onlineResolutionCaseC.errorStatus).json({ error: onlineResolutionCaseC.errorMessage });
         }
+        const verifiedOnlinePaymentCaseC = onlineResolutionCaseC.verifiedCurrentPayment;
+        const prepaidPaymentsToLinkCaseC = onlineResolutionCaseC.prepaidPaymentsToLink || [];
 
         const newRegistration = new Registration({
             universityName: (masterUniversity?.name || teamDetails.universityName).trim(),
@@ -1258,6 +1329,10 @@ router.post('/', registrationLimiter, async (req, res) => {
         if (verifiedOnlinePaymentCaseC) {
             verifiedOnlinePaymentCaseC.registrationId = savedRegistration._id;
             await verifiedOnlinePaymentCaseC.save();
+        }
+        for (const preDoc of prepaidPaymentsToLinkCaseC) {
+            preDoc.registrationId = savedRegistration._id;
+            await preDoc.save();
         }
 
         let accountsCreated = 0;
