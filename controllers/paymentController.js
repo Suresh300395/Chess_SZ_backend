@@ -271,6 +271,16 @@ exports.verifyPayment = async (req, res) => {
             return res.status(400).json({ error: `Payment was not captured (status: ${rpPayment.status}).` });
         }
 
+        const existingWithPid = await Payment.findOne({
+            paymentId: String(razorpay_payment_id).trim(),
+            _id: { $ne: paymentDoc._id }
+        }).lean();
+        if (existingWithPid) {
+            return res.status(409).json({
+                error: 'This payment ID is already associated with another payment order.'
+            });
+        }
+
         paymentDoc.paymentId = razorpay_payment_id;
         paymentDoc.signatureVerified = true;
         paymentDoc.status = 'PAID';
@@ -878,6 +888,13 @@ const runRazorpayPendingSync = async ({ actor = 'Razorpay Sync', onlyIfPending =
 
         const markOrderDocPaid = async (orderDoc, rpPay) => {
             if (!orderDoc || orderDoc.status === 'PAID') return false;
+            if (!rpPay || !rpPay.id || rpPay.order_id !== orderDoc.orderId) return false;
+            const existingWithPid = await Payment.findOne({
+                paymentId: rpPay.id,
+                _id: { $ne: orderDoc._id }
+            }).lean();
+            if (existingWithPid) return false;
+
             orderDoc.paymentId = rpPay.id;
             orderDoc.signatureVerified = true;
             orderDoc.status = 'PAID';
@@ -893,18 +910,10 @@ const runRazorpayPendingSync = async ({ actor = 'Razorpay Sync', onlyIfPending =
             return true;
         };
 
-        // 4. Reconcile pending Payment orders
+        // 4. Reconcile pending Payment orders STRICTLY by exact Razorpay order_id
+        //    (never reuse a paymentId from another orderId even if AIU-IDs overlap)
         for (const orderDoc of pendingOrders) {
-            let matchedRp = confirmedByOrderId.get(orderDoc.orderId);
-            if (!matchedRp && Array.isArray(orderDoc.playersSummary)) {
-                for (const ps of orderDoc.playersSummary) {
-                    const aiuId = normalizeAiuId(ps?.aiuId);
-                    if (aiuId && confirmedByAiuId.has(aiuId)) {
-                        matchedRp = confirmedByAiuId.get(aiuId);
-                        break;
-                    }
-                }
-            }
+            const matchedRp = confirmedByOrderId.get(orderDoc.orderId);
             if (matchedRp) {
                 const didUpdate = await markOrderDocPaid(orderDoc, matchedRp);
                 if (didUpdate) {

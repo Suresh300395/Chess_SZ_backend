@@ -35,26 +35,36 @@ const createMockRes = () => {
 describe('Payment -> FoodTokens synchronization', () => {
     const originals = {
         paymentFind: Payment.find,
+        paymentFindOne: Payment.findOne,
         regFind: Registration.find,
         regFindById: Registration.findById,
         regFindOne: Registration.findOne,
-        tokenFind: FoodToken.find
+        tokenFind: FoodToken.find,
+        fetch: global.fetch,
+        rpKeyId: process.env.RAZORPAY_KEY_ID,
+        rpKeySecret: process.env.RAZORPAY_KEY_SECRET
     };
 
     beforeEach(() => {
         Payment.find = originals.paymentFind;
+        Payment.findOne = originals.paymentFindOne;
         Registration.find = originals.regFind;
         Registration.findById = originals.regFindById;
         Registration.findOne = originals.regFindOne;
         FoodToken.find = originals.tokenFind;
+        global.fetch = originals.fetch;
     });
 
     afterEach(() => {
         Payment.find = originals.paymentFind;
+        Payment.findOne = originals.paymentFindOne;
         Registration.find = originals.regFind;
         Registration.findById = originals.regFindById;
         Registration.findOne = originals.regFindOne;
         FoodToken.find = originals.tokenFind;
+        global.fetch = originals.fetch;
+        process.env.RAZORPAY_KEY_ID = originals.rpKeyId;
+        process.env.RAZORPAY_KEY_SECRET = originals.rpKeySecret;
     });
 
     test('reconcilePaidPaymentDocsWithRegistrations updates Offline/Pending players covered by a linked PAID Razorpay order while preserving already Paid Offline players', async () => {
@@ -355,5 +365,88 @@ describe('Payment -> FoodTokens synchronization', () => {
         });
         assert.equal(secondRun.updatedPlayers, 0);
         assert.equal(regDoc.players[0].mealPaidAmount, 250);
+    });
+
+    test('runRazorpayPendingSync never attaches one Razorpay paymentId to a different orderId even when AIU-IDs overlap', async () => {
+        process.env.RAZORPAY_KEY_ID = 'rzp_test_key';
+        process.env.RAZORPAY_KEY_SECRET = 'rzp_test_secret';
+
+        const abandonedOrder = {
+            _id: new mongoose.Types.ObjectId(),
+            orderId: 'order_Abandoned1',
+            paymentId: '',
+            status: 'CREATED',
+            signatureVerified: false,
+            playersSummary: [{ playerName: 'Player A', aiuId: 'AIU-OVERLAP-1', actualAmount: 1500 }],
+            save: async () => abandonedOrder
+        };
+        const realPaidOrder = {
+            _id: new mongoose.Types.ObjectId(),
+            orderId: 'order_RealPaid2',
+            paymentId: '',
+            status: 'CREATED',
+            signatureVerified: false,
+            playersSummary: [{ playerName: 'Player A', aiuId: 'AIU-OVERLAP-1', actualAmount: 1500 }],
+            save: async () => realPaidOrder
+        };
+
+        const capturedRpPayment = {
+            id: 'pay_UniqueRp999',
+            order_id: 'order_RealPaid2',
+            status: 'captured',
+            method: 'upi',
+            email: 'a@test.com',
+            contact: '9876543210',
+            created_at: Math.floor(Date.now() / 1000),
+            notes: { aiuId: 'AIU-OVERLAP-1' }
+        };
+
+        global.fetch = async (url) => {
+            if (String(url).includes('/v1/payments?')) {
+                return { ok: true, json: async () => ({ items: [capturedRpPayment] }) };
+            }
+            if (String(url).includes('/v1/orders/')) {
+                return { ok: true, json: async () => ({ items: [] }) };
+            }
+            return { ok: false, json: async () => ({}) };
+        };
+
+        Payment.find = (filter = {}) => {
+            if (filter?.status && filter.status.$ne === 'PAID') {
+                return createChainableQuery([abandonedOrder, realPaidOrder]);
+            }
+            if (filter?.status === 'PAID') {
+                return createChainableQuery([realPaidOrder].filter(d => d.status === 'PAID'));
+            }
+            return createChainableQuery([]);
+        };
+        Payment.findOne = (filter = {}) => {
+            if (filter.paymentId === capturedRpPayment.id) {
+                const owner = [abandonedOrder, realPaidOrder].find(
+                    d => d.paymentId === capturedRpPayment.id && String(d._id) !== String(filter._id?.$ne)
+                );
+                return createChainableQuery(owner || null);
+            }
+            if (filter.orderId) {
+                return createChainableQuery(
+                    [abandonedOrder, realPaidOrder].find(d => d.orderId === filter.orderId) || null
+                );
+            }
+            return createChainableQuery(null);
+        };
+        Registration.find = () => createChainableQuery([]);
+
+        const result = await paymentController.runRazorpayPendingSync({
+            actor: 'Test Sync',
+            onlyIfPending: false
+        });
+
+        assert.equal(result.updatedOrders, 1);
+        assert.equal(realPaidOrder.status, 'PAID');
+        assert.equal(realPaidOrder.paymentId, 'pay_UniqueRp999');
+
+        // Abandoned order must remain CREATED with empty paymentId
+        assert.equal(abandonedOrder.status, 'CREATED');
+        assert.equal(abandonedOrder.paymentId, '');
     });
 });

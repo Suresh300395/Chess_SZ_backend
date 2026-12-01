@@ -9,8 +9,7 @@ const paymentSchema = new mongoose.Schema({
     },
     paymentId: {
         type: String,
-        default: '',
-        index: true
+        default: ''
     },
     signatureVerified: {
         type: Boolean,
@@ -74,5 +73,16 @@ const paymentSchema = new mongoose.Schema({
         default: null
     }
 }, { timestamps: true });
+
+// Ensure one Razorpay paymentId can never be linked to multiple order documents
+paymentSchema.index(
+    { paymentId: 1 },
+    {
+        unique: true,
+        partialFilterExpression: {
+            paymentId: { $type: 'string', $gt: '' }
+        }
+    }
+);
 
 module.exports = mongoose.models.Payment || mongoose.model('Payment', paymentSchema);
