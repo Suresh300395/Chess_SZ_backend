@@ -508,6 +508,25 @@ const isStaleCronFalsePositivePlayer = (player, regCreatedAt) => {
     );
 };
 
+const isPartialCronOverwritePlayer = (player) => {
+    if (!player) return false;
+    const status = String(player.mealPaymentStatus || '').trim().toUpperCase();
+    const mode = String(player.mealPaymentMode || '').trim().toLowerCase();
+    const collectedBy = String(player.mealCollectedBy || '').trim();
+    const paidAmt = Number(player.mealPaidAmount || 0);
+    const totalAmt = Number(player.mealTotalAmount || 0);
+    const hasKeys = Array.isArray(player.paidMealKeys) && player.paidMealKeys.length > 0;
+    return (
+        status === 'PAID' &&
+        mode === 'online' &&
+        collectedBy === 'Razorpay Auto-Sync Cron' &&
+        hasKeys &&
+        paidAmt > 0 &&
+        totalAmt > 0 &&
+        paidAmt < totalAmt
+    );
+};
+
 const healStaleCronFalsePositives = async () => {
     try {
         const regs = await Registration.find({
@@ -526,6 +545,13 @@ const healStaleCronFalsePositives = async () => {
             if (!reg || typeof reg.save !== 'function' || !Array.isArray(reg.players)) continue;
             let regModified = false;
             for (const player of reg.players) {
+                if (isPartialCronOverwritePlayer(player)) {
+                    player.mealPaymentStatus = 'Partial';
+                    player.mealCollectedBy = 'Razorpay Online';
+                    regModified = true;
+                    healed++;
+                    continue;
+                }
                 if (!isStaleCronFalsePositivePlayer(player, reg.createdAt)) continue;
                 player.mealPaymentMode = 'Offline';
                 player.mealPaymentStatus = 'Pending';
@@ -741,6 +767,7 @@ const reconcilePaidPaymentDocsWithRegistrations = async ({
 exports.reconcilePaidPaymentDocsWithRegistrations = reconcilePaidPaymentDocsWithRegistrations;
 exports.findMatchingRegistrationPlayer = findMatchingRegistrationPlayer;
 exports.isStaleCronFalsePositivePlayer = isStaleCronFalsePositivePlayer;
+exports.isPartialCronOverwritePlayer = isPartialCronOverwritePlayer;
 
 const extractAiuIdsFromNotes = (notes) => {
     const raw = notes && typeof notes === 'object' ? (notes.aiuId || notes.aiu_id || '') : '';
@@ -924,10 +951,15 @@ const runRazorpayPendingSync = async ({ actor = 'Razorpay Sync', onlyIfPending =
 
         // 3. Auto-capture authorized payments & index confirmed (captured) payments
         const isServerTestingMode = resolveTestingMode(false);
-        const allLocalOrders = await Payment.find({ gateway: 'RAZORPAY' }).select('orderId status').lean().catch(() => []);
-        const knownLocalOrderIds = new Set(
-            (Array.isArray(allLocalOrders) ? allLocalOrders : []).map(o => o.orderId).filter(Boolean)
-        );
+        const allLocalOrders = await Payment.find({ gateway: 'RAZORPAY' }).select('orderId status playersSummary actualAmount').lean().catch(() => []);
+        const localOrderByOrderId = new Map();
+        const knownLocalOrderIds = new Set();
+        for (const ord of (Array.isArray(allLocalOrders) ? allLocalOrders : [])) {
+            if (ord?.orderId) {
+                knownLocalOrderIds.add(ord.orderId);
+                localOrderByOrderId.set(ord.orderId, ord);
+            }
+        }
 
         const confirmedByOrderId = new Map();
         const confirmedByAiuId = new Map();
@@ -1026,14 +1058,14 @@ const runRazorpayPendingSync = async ({ actor = 'Razorpay Sync', onlyIfPending =
                     if (reg.createdAt && matchedTime && matchedTime.getTime() < new Date(reg.createdAt).getTime() - 60000) {
                         continue;
                     }
-                    player.mealPaymentMode = 'Online';
-                    player.mealPaymentStatus = 'Paid';
-                    player.mealPaidAt = matchedRp.created_at ? new Date(matchedRp.created_at * 1000) : new Date();
-                    player.mealCollectedBy = adminActor;
-                    if (matchedRp.order_id) player.mealOrderId = matchedRp.order_id;
-                    player.mealPaymentId = matchedRp.id;
-                    regModified = true;
-                    updatedPlayers++;
+
+                    const appliedOrders = new Set([
+                        ...(Array.isArray(player.mealOrderIds) ? player.mealOrderIds : []),
+                        ...(player.mealOrderId ? [player.mealOrderId] : [])
+                    ].filter(Boolean));
+                    if (appliedOrders.has(matchedRp.order_id)) {
+                        continue;
+                    }
 
                     if (matchedRp.order_id) {
                         const existingOrder = await Payment.findOne({ orderId: matchedRp.order_id });
@@ -1041,6 +1073,28 @@ const runRazorpayPendingSync = async ({ actor = 'Razorpay Sync', onlyIfPending =
                             await markOrderDocPaid(existingOrder, matchedRp);
                         }
                     }
+
+                    // If this order carries per-player/coupon playersSummary (or the player already has Partial status),
+                    // leave settlement to Step 6 (reconcilePaidPaymentDocsWithRegistrations) so Partial is never forced to Paid.
+                    const localOrder = localOrderByOrderId.get(matchedRp.order_id);
+                    const hasOrderPlayersSummary = Boolean(localOrder && Array.isArray(localOrder.playersSummary) && localOrder.playersSummary.length > 0);
+                    const isPartialPlayer = String(player.mealPaymentStatus || '').trim().toUpperCase() === 'PARTIAL' ||
+                        (Array.isArray(player.paidMealKeys) && player.paidMealKeys.length > 0);
+                    if (hasOrderPlayersSummary || isPartialPlayer) {
+                        continue;
+                    }
+
+                    player.mealPaymentMode = 'Online';
+                    player.mealPaymentStatus = 'Paid';
+                    player.mealPaidAt = matchedRp.created_at ? new Date(matchedRp.created_at * 1000) : new Date();
+                    player.mealCollectedBy = adminActor;
+                    if (matchedRp.order_id) {
+                        player.mealOrderId = matchedRp.order_id;
+                        player.mealOrderIds = Array.from(new Set([...appliedOrders, matchedRp.order_id]));
+                    }
+                    player.mealPaymentId = matchedRp.id;
+                    regModified = true;
+                    updatedPlayers++;
 
                     updatedDetails.push({
                         type: 'player',

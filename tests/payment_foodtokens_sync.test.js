@@ -797,4 +797,148 @@ describe('Payment -> FoodTokens synchronization', () => {
         assert.equal(regDoc.players[0].mealCollectedBy, '');
         assert.equal(regDoc.players[0].mealPaidAt, null);
     });
+
+    test('runRazorpayPendingSync does NOT overwrite a Partial online coupon payment (₹350 of ₹1,000) to Paid', async () => {
+        process.env.RAZORPAY_KEY_ID = 'rzp_live_test';
+        process.env.RAZORPAY_KEY_SECRET = 'secret';
+        process.env.PAYMENT_TESTING = 'false';
+
+        const regId = new mongoose.Types.ObjectId();
+        let regSaved = false;
+
+        const partialOrder = {
+            _id: new mongoose.Types.ObjectId(),
+            orderId: 'order_U6mcYV7ldLEvok',
+            paymentId: 'pay_U6mcfuLBPm02Yv',
+            registrationId: regId,
+            universityName: 'Jawaharlal Nehru Technological University Gurajada Vizianagaram-Andhra Pradesh',
+            status: 'PAID',
+            gateway: 'RAZORPAY',
+            actualAmount: 2100,
+            paidAt: new Date('2026-12-01T12:31:33.625Z'),
+            playersSummary: [
+                {
+                    playerName: 'Duppala Tarakeswara rao',
+                    aiuId: 'AIU-26-05-0042923',
+                    mobileNo: '9392820461',
+                    actualAmount: 350,
+                    paidMealKeys: [
+                        '2026-12-01_Dinner',
+                        '2026-12-02_Breakfast',
+                        '2026-12-02_Lunch',
+                        '2026-12-02_Dinner'
+                    ]
+                }
+            ]
+        };
+
+        const regDoc = {
+            _id: regId,
+            universityName: partialOrder.universityName,
+            createdAt: new Date('2026-12-01T12:24:39.875Z'),
+            coaches: [],
+            players: [
+                {
+                    _id: new mongoose.Types.ObjectId(),
+                    playerName: 'Duppala Tarakeswara rao',
+                    aiuId: 'AIU-26-05-0042923',
+                    mobileNo: '9392820461',
+                    foodWilling: 'Yes',
+                    mealPaymentMode: 'Online',
+                    mealPaymentStatus: 'Partial',
+                    mealTotalAmount: 1000,
+                    mealPaidAmount: 350,
+                    paidMealKeys: [...partialOrder.playersSummary[0].paidMealKeys],
+                    mealOrderId: 'order_U6mcYV7ldLEvok',
+                    mealOrderIds: ['order_U6mcYV7ldLEvok']
+                }
+            ],
+            markModified: () => {},
+            save: async () => {
+                regSaved = true;
+            }
+        };
+
+        const rpPay = {
+            id: 'pay_U6mcfuLBPm02Yv',
+            order_id: 'order_U6mcYV7ldLEvok',
+            status: 'captured',
+            method: 'upi',
+            amount: 210000,
+            created_at: Math.floor(new Date('2026-12-01T12:31:33.625Z').getTime() / 1000),
+            notes: { aiuId: 'AIU-26-05-0042923' }
+        };
+
+        global.fetch = async (url) => {
+            if (String(url).includes('/v1/payments?')) {
+                return { ok: true, json: async () => ({ items: [rpPay] }) };
+            }
+            return { ok: false, json: async () => ({}) };
+        };
+
+        Payment.find = (filter = {}) => {
+            if (filter?.status && filter.status.$ne === 'PAID') {
+                return createChainableQuery([]);
+            }
+            if (filter?.status === 'PAID') {
+                return createChainableQuery([partialOrder]);
+            }
+            return createChainableQuery([partialOrder]);
+        };
+        Payment.findOne = () => createChainableQuery(partialOrder);
+        Registration.find = () => createChainableQuery([regDoc]);
+        Registration.findById = () => createChainableQuery(regDoc);
+
+        const result = await paymentController.runRazorpayPendingSync({
+            actor: 'Razorpay Auto-Sync Cron',
+            onlyIfPending: false
+        });
+
+        assert.equal(regSaved, false);
+        assert.equal(result.updatedPlayers, 0);
+        assert.equal(regDoc.players[0].mealPaymentStatus, 'Partial');
+        assert.equal(regDoc.players[0].mealPaidAmount, 350);
+    });
+
+    test('reconcilePaidPaymentDocsWithRegistrations heals partial online payments previously overwritten to Paid by Razorpay Auto-Sync Cron', async () => {
+        const regId = new mongoose.Types.ObjectId();
+        let saved = false;
+        const regDoc = {
+            _id: regId,
+            universityName: 'Jawaharlal Nehru Technological University Gurajada Vizianagaram-Andhra Pradesh',
+            createdAt: new Date('2026-12-01T12:24:39.875Z'),
+            coaches: [],
+            players: [
+                {
+                    _id: new mongoose.Types.ObjectId(),
+                    playerName: 'Duppala Tarakeswara rao',
+                    aiuId: 'AIU-26-05-0042923',
+                    foodWilling: 'Yes',
+                    mealPaymentMode: 'Online',
+                    mealPaymentStatus: 'Paid',
+                    mealTotalAmount: 1000,
+                    mealPaidAmount: 350,
+                    paidMealKeys: ['2026-12-01_Dinner', '2026-12-02_Breakfast', '2026-12-02_Lunch', '2026-12-02_Dinner'],
+                    mealOrderIds: ['order_U6mcYV7ldLEvok'],
+                    mealCollectedBy: 'Razorpay Auto-Sync Cron'
+                }
+            ],
+            markModified: () => {},
+            save: async () => {
+                saved = true;
+            }
+        };
+
+        Registration.find = () => createChainableQuery([regDoc]);
+        Payment.find = () => createChainableQuery([]);
+
+        await paymentController.reconcilePaidPaymentDocsWithRegistrations({
+            actor: 'Razorpay Online'
+        });
+
+        assert.equal(saved, true);
+        assert.equal(regDoc.players[0].mealPaymentStatus, 'Partial');
+        assert.equal(regDoc.players[0].mealPaidAmount, 350);
+        assert.equal(regDoc.players[0].mealCollectedBy, 'Razorpay Online');
+    });
 });

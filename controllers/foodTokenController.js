@@ -5,7 +5,8 @@ const Payment = require('../models/Payment');
 const {
     reconcilePaidPaymentDocsWithRegistrations,
     findMatchingRegistrationPlayer,
-    isStaleCronFalsePositivePlayer
+    isStaleCronFalsePositivePlayer,
+    isPartialCronOverwritePlayer
 } = require('./paymentController');
 const { MEAL_TYPES, EVENT_NAME, getTodayString, isMealTokenExpired, calculateMealPlanPricing } = require('../config/mealConfig');
 
@@ -115,12 +116,15 @@ exports.getPeople = async (req, res) => {
 
                         const fullPlayerAmount = Number(player.mealTotalAmount) || priced.totalAmount;
                         const staleFalsePositive = isStaleCronFalsePositivePlayer(player, reg.createdAt);
+                        const partialCronOverwrite = !staleFalsePositive && isPartialCronOverwritePlayer(player);
                         let resolvedPaymentMode = staleFalsePositive ? 'Offline' : (player.mealPaymentMode || '');
-                        let resolvedPaymentStatus = staleFalsePositive ? 'Pending' : (player.mealPaymentStatus || '');
+                        let resolvedPaymentStatus = staleFalsePositive
+                            ? 'Pending'
+                            : (partialCronOverwrite ? 'Partial' : (player.mealPaymentStatus || ''));
                         let resolvedPaidAmount = staleFalsePositive ? 0 : Number(player.mealPaidAmount || 0);
                         let resolvedPaidKeys = staleFalsePositive ? [] : (Array.isArray(player.paidMealKeys) ? [...player.paidMealKeys] : []);
                         let resolvedPaidAt = staleFalsePositive ? null : (player.mealPaidAt || null);
-                        let resolvedCollectedBy = staleFalsePositive ? '' : (player.mealCollectedBy || '');
+                        let resolvedCollectedBy = staleFalsePositive ? '' : (partialCronOverwrite ? 'Razorpay Online' : (player.mealCollectedBy || ''));
 
                         if (String(resolvedPaymentStatus).trim().toLowerCase() === 'paid') {
                             resolvedPaidAmount = resolvedPaidAmount || fullPlayerAmount;
@@ -468,6 +472,8 @@ const isPlayerCouponPaid = (player, regCreatedAt, mealDate, mealType) => {
     const key = `${mealDate}_${mealType}`;
     const paidKeys = Array.isArray(player.paidMealKeys) ? player.paidMealKeys : [];
     if (paidKeys.includes(key)) return true;
+
+    if (isPartialCronOverwritePlayer(player)) return false;
 
     const isFullPaid = String(player.mealPaymentStatus || '').trim().toLowerCase() === 'paid';
     if (!isFullPaid) return false;
