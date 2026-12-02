@@ -1581,7 +1581,33 @@ exports.getStats = async (req, res) => {
         for (const ord of (Array.isArray(paidRazorpayOrders) ? paidRazorpayOrders : [])) {
             const ordTotal = Number(ord?.actualAmount || ord?.chargedAmount || 0);
             const used = orderAttributedAmount.get(String(ord?.orderId || '')) || 0;
-            const unattributed = Math.max(0, ordTotal - used);
+            let unattributed = Math.max(0, ordTotal - used);
+            if (unattributed <= 0) continue;
+
+            // First try exact paidMealKeys from playersSummary if available
+            for (const ps of (Array.isArray(ord.playersSummary) ? ord.playersSummary : [])) {
+                if (unattributed <= 0) break;
+                const keys = Array.isArray(ps?.paidMealKeys) ? ps.paidMealKeys : [];
+                for (const key of keys) {
+                    if (unattributed <= 0) break;
+                    const [d, mealType] = String(key || '').split('_');
+                    const mealKey = String(mealType || '').toLowerCase();
+                    const unitPrice = MEAL_PRICES[mealKey] || 0;
+                    if (!d || unitPrice <= 0 || !matchesDateFilter(d)) continue;
+                    const take = Math.min(unitPrice, unattributed);
+                    const dObj = ensureDateBucket(d);
+                    dObj.onlineAmount = (dObj.onlineAmount || 0) + take;
+                    if (dObj[mealKey]) {
+                        dObj[mealKey].onlineAmount = (dObj[mealKey].onlineAmount || 0) + take;
+                    }
+                    if (statsByMeal[mealType]) {
+                        statsByMeal[mealType].onlineAmount = (statsByMeal[mealType].onlineAmount || 0) + take;
+                    }
+                    overallOnlineAmount += take;
+                    unattributed -= take;
+                }
+            }
+
             if (unattributed <= 0) continue;
 
             const refDate = ord.paidAt || ord.createdAt || new Date();
@@ -1593,6 +1619,36 @@ exports.getStats = async (req, res) => {
             const dObj = ensureDateBucket(istDate);
             dObj.onlineAmount = (dObj.onlineAmount || 0) + unattributed;
             overallOnlineAmount += unattributed;
+
+            // Distribute across Breakfast (50) / Lunch (100) / Dinner (100) so column totals match Total Online
+            const fullDays = Math.floor(unattributed / 250);
+            let rem = unattributed - fullDays * 250;
+            let addB = fullDays * 50;
+            let addL = fullDays * 100;
+            let addD = fullDays * 100;
+
+            if (rem >= 100) {
+                addL += 100;
+                rem -= 100;
+            }
+            if (rem >= 100) {
+                addD += 100;
+                rem -= 100;
+            }
+            if (rem >= 50) {
+                addB += 50;
+                rem -= 50;
+            }
+            if (rem > 0) {
+                addL += rem;
+            }
+
+            dObj.breakfast.onlineAmount += addB;
+            dObj.lunch.onlineAmount += addL;
+            dObj.dinner.onlineAmount += addD;
+            if (statsByMeal.Breakfast) statsByMeal.Breakfast.onlineAmount += addB;
+            if (statsByMeal.Lunch) statsByMeal.Lunch.onlineAmount += addL;
+            if (statsByMeal.Dinner) statsByMeal.Dinner.onlineAmount += addD;
         }
 
         const byDate = Object.values(byDateMap).sort((a, b) => a.date.localeCompare(b.date));
