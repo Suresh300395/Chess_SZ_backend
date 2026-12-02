@@ -2511,4 +2511,104 @@ router.eligibilityHelpers = {
     hasMeaningfulCoachFields
 };
 
+/**
+ * PUT /api/registration/:id/food-willing
+ * Admin endpoint to toggle or bulk-update player foodWilling ('Yes' | 'No') for a university registration.
+ */
+router.put('/:id/food-willing', verifyToken, requireAdmin, async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ message: 'Invalid registration ID' });
+        }
+
+        const rawWilling = String(req.body?.foodWilling || '').trim();
+        const nextFoodWilling = rawWilling.toLowerCase() === 'yes' ? 'Yes' : (rawWilling.toLowerCase() === 'no' ? 'No' : '');
+        if (!nextFoodWilling) {
+            return res.status(400).json({ message: 'foodWilling must be "Yes" or "No"' });
+        }
+
+        const playerIdsInput = req.body?.playerIds;
+        const targetAll = !Array.isArray(playerIdsInput) || playerIdsInput.length === 0;
+        const targetIdSet = targetAll ? null : new Set(playerIdsInput.map(pid => String(pid)));
+
+        const reg = await Registration.findById(id);
+        if (!reg) {
+            return res.status(404).json({ message: 'Registration not found' });
+        }
+
+        const players = Array.isArray(reg.players) ? reg.players : [];
+        const teamArrivals = players.map(p => p.arrivalDate).filter(Boolean).sort();
+        const teamDepartures = players.map(p => p.departureDate).filter(Boolean).sort();
+        const fallbackArrival = teamArrivals[0] || '';
+        const fallbackDeparture = teamDepartures[teamDepartures.length - 1] || '';
+
+        let updatedCount = 0;
+        const skippedPaidNames = [];
+
+        for (const player of players) {
+            if (targetIdSet && !targetIdSet.has(String(player._id))) continue;
+
+            if (nextFoodWilling === 'Yes') {
+                const effArrival = player.arrivalDate || fallbackArrival;
+                const effDeparture = player.departureDate || fallbackDeparture;
+                const priced = calculateMealPlanPricing(player.mealPlan, 'Yes', effArrival, effDeparture);
+                player.foodWilling = 'Yes';
+                player.mealPlan = priced.mealPlan;
+                player.mealTotalAmount = priced.totalAmount;
+                const statusLower = String(player.mealPaymentStatus || '').trim().toLowerCase();
+                if (statusLower !== 'paid' && statusLower !== 'partial') {
+                    player.mealPaymentMode = player.mealPaymentMode || 'Offline';
+                    player.mealPaymentStatus = player.mealPaymentStatus || 'Pending';
+                }
+                updatedCount++;
+            } else {
+                const statusLower = String(player.mealPaymentStatus || '').trim().toLowerCase();
+                if (statusLower === 'paid' || statusLower === 'partial' || Number(player.mealPaidAmount || 0) > 0) {
+                    skippedPaidNames.push(player.playerName || 'Player');
+                    continue;
+                }
+                player.foodWilling = 'No';
+                player.mealPlan = [];
+                player.mealTotalAmount = 0;
+                player.mealPaymentMode = '';
+                player.mealPaymentStatus = '';
+                updatedCount++;
+            }
+        }
+
+        if (updatedCount === 0 && skippedPaidNames.length > 0) {
+            return res.status(400).json({
+                message: `Cannot change food to No because payment is already recorded for: ${skippedPaidNames.join(', ')}`
+            });
+        }
+
+        if (updatedCount > 0) {
+            reg.markModified('players');
+            await reg.save();
+
+            try {
+                const io = require('../socket').getIO();
+                if (io) {
+                    io.emit('dataUpdated');
+                    io.emit('foodTokenUpdated');
+                    io.emit('universityUpdated');
+                }
+            } catch (_) {
+                // Socket may not be initialized in tests
+            }
+        }
+
+        return res.status(200).json({
+            message: `Updated food status to ${nextFoodWilling} for ${updatedCount} player(s).`,
+            updatedCount,
+            skippedPaidNames,
+            registration: reg
+        });
+    } catch (error) {
+        console.error('Error updating foodWilling:', error);
+        return res.status(500).json({ message: 'Failed to update food status' });
+    }
+});
+
 module.exports = router;

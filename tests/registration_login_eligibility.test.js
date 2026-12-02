@@ -342,5 +342,80 @@ describe('Registration Login Eligibility & Empty Submission Guard', () => {
             assert.equal(body.data.players[0].roomAllocation.roomNumber, '109');
             assert.equal(body.data.players[1].roomAllocation.roomNumber, '109');
         });
+
+        test('PUT /:id/food-willing converts foodWilling No -> Yes (initializing mealPlan, mealTotalAmount, Offline/Pending) and blocks changing Paid players to No', async () => {
+            const foodLayer = registrationRouter.stack.find(
+                (l) => l.route && l.route.path === '/:id/food-willing' && l.route.methods.put
+            );
+            assert.ok(foodLayer, 'PUT /:id/food-willing route should exist');
+            const putHandler = foodLayer.route.stack[foodLayer.route.stack.length - 1].handle;
+
+            const regId = new mongoose.Types.ObjectId();
+            const pNoId = new mongoose.Types.ObjectId();
+            const pPaidId = new mongoose.Types.ObjectId();
+            let saved = false;
+
+            const mockReg = {
+                _id: regId,
+                universityName: 'Sri Krishnadevaraya University',
+                players: [
+                    {
+                        _id: pNoId,
+                        playerName: 'Player Food No',
+                        foodWilling: 'No',
+                        arrivalDate: '2026-12-01',
+                        departureDate: '2026-12-05',
+                        mealPlan: [],
+                        mealTotalAmount: 0,
+                        mealPaidAmount: 0,
+                        mealPaymentMode: '',
+                        mealPaymentStatus: ''
+                    },
+                    {
+                        _id: pPaidId,
+                        playerName: 'Player Already Paid',
+                        foodWilling: 'Yes',
+                        arrivalDate: '2026-12-01',
+                        departureDate: '2026-12-05',
+                        mealPlan: [],
+                        mealTotalAmount: 1250,
+                        mealPaidAmount: 1250,
+                        mealPaymentMode: 'Online',
+                        mealPaymentStatus: 'Paid'
+                    }
+                ],
+                markModified: () => {},
+                save: async () => {
+                    saved = true;
+                }
+            };
+
+            Registration.findById = async (id) => (String(id) === String(regId) ? mockReg : null);
+
+            // 1. Switch pNoId from No -> Yes
+            const resYes = createMockRes();
+            await putHandler({
+                params: { id: String(regId) },
+                body: { playerIds: [String(pNoId)], foodWilling: 'Yes' }
+            }, resYes);
+
+            assert.equal(resYes.getStatus(), 200);
+            assert.equal(saved, true);
+            assert.equal(mockReg.players[0].foodWilling, 'Yes');
+            assert.ok(mockReg.players[0].mealPlan.length > 0);
+            assert.equal(mockReg.players[0].mealTotalAmount, 1250);
+            assert.equal(mockReg.players[0].mealPaymentMode, 'Offline');
+            assert.equal(mockReg.players[0].mealPaymentStatus, 'Pending');
+
+            // 2. Reject switching already-Paid pPaidId from Yes -> No
+            const resPaidNo = createMockRes();
+            await putHandler({
+                params: { id: String(regId) },
+                body: { playerIds: [String(pPaidId)], foodWilling: 'No' }
+            }, resPaidNo);
+
+            assert.equal(resPaidNo.getStatus(), 400);
+            assert.equal(mockReg.players[1].foodWilling, 'Yes');
+        });
     });
 });
