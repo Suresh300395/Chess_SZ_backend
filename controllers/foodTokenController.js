@@ -1928,7 +1928,19 @@ exports.confirmPayment = async (req, res) => {
                         player.mealTotalAmount = fullAmount;
                     }
 
-                    const wasAlreadyPaid = String(player.mealPaymentStatus || '').trim().toLowerCase() === 'paid';
+                    const rawPaidBefore = Number(player.mealPaidAmount || 0);
+                    const hasOrderLinked = Boolean(player.mealOrderId) || (Array.isArray(player.mealOrderIds) && player.mealOrderIds.length > 0);
+                    const staleCronBefore =
+                        String(player.mealPaymentStatus || '').trim().toLowerCase() === 'paid' &&
+                        String(player.mealPaymentMode || '').trim().toLowerCase() === 'online' &&
+                        String(player.mealCollectedBy || '').trim() === 'Razorpay Auto-Sync Cron' &&
+                        !hasOrderLinked &&
+                        rawPaidBefore === 0;
+                    const partialBefore = rawPaidBefore > 0 && fullAmount > 0 && rawPaidBefore < fullAmount;
+                    const wasAlreadyPaid =
+                        String(player.mealPaymentStatus || '').trim().toLowerCase() === 'paid' &&
+                        !staleCronBefore &&
+                        !partialBefore;
                     const rawSel = (selectionsByPerson && selectionsByPerson[String(player._id)])
                         || paidSelections;
                     const normalizedKeys = Array.isArray(rawSel)
@@ -1938,43 +1950,49 @@ exports.confirmPayment = async (req, res) => {
                     if (normalizedKeys.length > 0) {
                         const existingKeys = new Set(Array.isArray(player.paidMealKeys) ? player.paidMealKeys : []);
                         let addedAmt = 0;
+                        let extraUnoptedAmt = 0;
                         for (const key of normalizedKeys) {
                             if (!existingKeys.has(key)) {
                                 existingKeys.add(key);
-                                addedAmt += getMealSelectionKeyPrice(key);
-                            }
-                        }
-                        player.paidMealKeys = Array.from(existingKeys);
-
-                        if (wasAlreadyPaid) {
-                            // Player already paid for their opted meals; any extra un-opted coupons expand total/paid cleanly
-                            const optedKeysAlreadyCovered = normalizedKeys.every(key => {
+                                const keyPrice = getMealSelectionKeyPrice(key);
+                                addedAmt += keyPrice;
                                 const lastUnderscore = key.lastIndexOf('_');
                                 const mDate = key.substring(0, lastUnderscore);
                                 const mType = key.substring(lastUnderscore + 1).toLowerCase();
                                 const dayEntry = Array.isArray(player.mealPlan)
                                     ? player.mealPlan.find(d => d && String(d.date || '').trim() === mDate)
                                     : null;
-                                if (dayEntry) {
-                                    return dayEntry[mType] !== false && dayEntry[mType] !== 0;
+                                const isOpted = dayEntry
+                                    ? (dayEntry[mType] !== false && dayEntry[mType] !== 0)
+                                    : (player.foodWilling === 'Yes' && (!Array.isArray(player.mealPlan) || player.mealPlan.length === 0));
+                                if (!isOpted) {
+                                    extraUnoptedAmt += keyPrice;
                                 }
-                                return player.foodWilling === 'Yes' && (!Array.isArray(player.mealPlan) || player.mealPlan.length === 0);
-                            });
-                            if (!optedKeysAlreadyCovered && addedAmt > 0) {
-                                const prevBase = Math.max(Number(player.mealPaidAmount || 0), fullAmount);
-                                player.mealTotalAmount = prevBase + addedAmt;
-                                player.mealPaidAmount = prevBase + addedAmt;
+                            }
+                        }
+                        player.paidMealKeys = Array.from(existingKeys);
+
+                        if (wasAlreadyPaid) {
+                            // Player already paid for their opted meals; any extra un-opted coupons expand total/paid cleanly
+                            if (extraUnoptedAmt > 0) {
+                                const prevBase = Math.max(rawPaidBefore, fullAmount);
+                                player.mealTotalAmount = prevBase + extraUnoptedAmt;
+                                player.mealPaidAmount = prevBase + extraUnoptedAmt;
                             } else {
-                                player.mealPaidAmount = Math.max(Number(player.mealPaidAmount || 0), fullAmount);
+                                player.mealPaidAmount = Math.max(rawPaidBefore, fullAmount);
                             }
                             player.mealPaymentStatus = 'Paid';
                         } else {
-                            const prevPaid = Number(player.mealPaidAmount || 0);
-                            const nextPaid = fullAmount > 0
-                                ? Math.min(fullAmount, prevPaid + addedAmt)
+                            const updatedFull = fullAmount + extraUnoptedAmt;
+                            if (extraUnoptedAmt > 0) {
+                                player.mealTotalAmount = updatedFull;
+                            }
+                            const prevPaid = staleCronBefore ? 0 : rawPaidBefore;
+                            const nextPaid = updatedFull > 0
+                                ? Math.min(updatedFull, prevPaid + addedAmt)
                                 : (prevPaid + addedAmt);
-                            const coversFull = fullAmount <= 0 || nextPaid >= fullAmount;
-                            player.mealPaidAmount = coversFull ? (fullAmount || nextPaid) : nextPaid;
+                            const coversFull = updatedFull <= 0 || nextPaid >= updatedFull;
+                            player.mealPaidAmount = coversFull ? (updatedFull || nextPaid) : nextPaid;
                             player.mealPaymentStatus = coversFull ? 'Paid' : 'Partial';
                         }
                     } else {

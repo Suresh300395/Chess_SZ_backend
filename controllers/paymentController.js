@@ -721,7 +721,14 @@ const reconcilePaidPaymentDocsWithRegistrations = async ({
                     continue;
                 }
 
-                const isAlreadyPaid = String(matchedPlayer.mealPaymentStatus || '').trim().toUpperCase() === 'PAID';
+                const rawPaidBefore = Number(matchedPlayer.mealPaidAmount || 0);
+                const fullBase = Number(matchedPlayer.mealTotalAmount || 0);
+                const incomingKeys = Array.isArray(ps.paidMealKeys) ? ps.paidMealKeys.filter(Boolean) : [];
+                const existingKeysArr = Array.isArray(matchedPlayer.paidMealKeys) ? matchedPlayer.paidMealKeys : [];
+                const hasNewIncomingKeys = incomingKeys.some(k => !existingKeysArr.includes(k));
+                const isPartialAlready = rawPaidBefore > 0 && fullBase > 0 && rawPaidBefore < fullBase;
+                const isFollowUpOrder = (appliedOrders.size > 0 && hasNewIncomingKeys) || isPartialAlready;
+                const isAlreadyPaid = String(matchedPlayer.mealPaymentStatus || '').trim().toUpperCase() === 'PAID' && !isFollowUpOrder;
                 if (!isAlreadyPaid) {
                     const pricedFull = calculateMealPlanPricing(
                         matchedPlayer.mealPlan,
@@ -731,25 +738,30 @@ const reconcilePaidPaymentDocsWithRegistrations = async ({
                     );
                     const fullAmount = Number(matchedPlayer.mealTotalAmount) || pricedFull.totalAmount || Number(ps.actualAmount || 0);
                     const incomingAmount = Number(ps.actualAmount || 0);
-                    const incomingKeys = Array.isArray(ps.paidMealKeys) ? ps.paidMealKeys.filter(Boolean) : [];
                     const mergedKeySet = new Set([
-                        ...(Array.isArray(matchedPlayer.paidMealKeys) ? matchedPlayer.paidMealKeys : []),
+                        ...existingKeysArr,
                         ...incomingKeys
                     ]);
                     if (mergedKeySet.size > 0) {
                         matchedPlayer.paidMealKeys = Array.from(mergedKeySet);
                     }
 
-                    const nextPaidAmount = incomingKeys.length === 0 && (fullAmount <= 0 || incomingAmount >= fullAmount)
-                        ? (fullAmount || incomingAmount)
-                        : Math.min(
-                            fullAmount || (Number(matchedPlayer.mealPaidAmount || 0) + incomingAmount),
-                            Number(matchedPlayer.mealPaidAmount || 0) + incomingAmount
-                        );
+                    const mergedKeysTotalAmt = mergedKeySet.size > 0 ? sumMealKeysAmount(Array.from(mergedKeySet)) : 0;
+                    const expandedTotal = Math.max(fullAmount, mergedKeysTotalAmt, rawPaidBefore + incomingAmount);
 
-                    const coversFull = fullAmount <= 0
+                    const nextPaidAmount = incomingKeys.length === 0 && (fullAmount <= 0 || incomingAmount >= fullAmount) && !isFollowUpOrder
+                        ? (fullAmount || incomingAmount)
+                        : (isFollowUpOrder && hasNewIncomingKeys
+                            ? Math.max(mergedKeysTotalAmt, rawPaidBefore + incomingAmount)
+                            : Math.min(
+                                expandedTotal || (rawPaidBefore + incomingAmount),
+                                rawPaidBefore + incomingAmount
+                            ));
+
+                    const finalTotal = Math.max(fullAmount, nextPaidAmount);
+                    const coversFull = finalTotal <= 0
                         ? incomingKeys.length === 0
-                        : nextPaidAmount >= fullAmount;
+                        : nextPaidAmount >= finalTotal;
 
                     matchedPlayer.foodWilling = 'Yes';
                     matchedPlayer.mealPaymentMode = 'Online';
@@ -762,7 +774,7 @@ const reconcilePaidPaymentDocsWithRegistrations = async ({
                     matchedPlayer.mealPaymentId = orderDoc.paymentId || '';
                     if (!matchedPlayer.mobileNo && ps.mobileNo) matchedPlayer.mobileNo = ps.mobileNo;
                     if (!matchedPlayer.aiuId && ps.aiuId) matchedPlayer.aiuId = ps.aiuId;
-                    if (!matchedPlayer.mealTotalAmount && fullAmount) matchedPlayer.mealTotalAmount = fullAmount;
+                    if (finalTotal > Number(matchedPlayer.mealTotalAmount || 0)) matchedPlayer.mealTotalAmount = finalTotal;
                     regModified = true;
                     updatedPlayers++;
                     updatedDetails.push({

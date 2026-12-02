@@ -558,6 +558,264 @@ describe('Payment -> FoodTokens synchronization', () => {
         assert.equal(res.body.mealPayment.paymentId, 'pay_U6cfCZ3t3nms5y');
     });
 
+    test('authController.getDashboard reports partial paid amount (₹350 of ₹1000) and remaining balance for partially paid player even if status says Paid', async () => {
+        const regId = new mongoose.Types.ObjectId();
+        const playerId = new mongoose.Types.ObjectId();
+        const userId = new mongoose.Types.ObjectId();
+
+        User.findById = () => createChainableQuery({
+            _id: userId,
+            name: 'Duppala Tarakeswara rao',
+            username: '9000011111',
+            mobile: '9000011111',
+            role: 'player',
+            participantType: 'player',
+            registrationId: regId,
+            participantId: playerId,
+            save: async () => ({})
+        });
+
+        const paidKeys = [
+            '2026-12-01_Dinner',
+            '2026-12-02_Breakfast',
+            '2026-12-02_Lunch',
+            '2026-12-02_Dinner'
+        ];
+
+        Registration.findById = () => createChainableQuery({
+            _id: regId,
+            createdAt: new Date('2026-12-01T10:00:00.000Z'),
+            universityName: 'Jawaharlal Nehru Technological University Gurajada Vizianagaram-Andhra Pradesh',
+            cautionDeposit: { paid: false, amount: 0 },
+            players: [
+                {
+                    _id: playerId,
+                    playerName: 'Duppala Tarakeswara rao',
+                    aiuId: 'AIU-JNTUGV-01',
+                    mobileNo: '9000011111',
+                    foodWilling: 'Yes',
+                    arrivalDate: '2026-12-01',
+                    departureDate: '2026-12-05',
+                    mealTotalAmount: 1000,
+                    mealPaidAmount: 350,
+                    paidMealKeys: paidKeys,
+                    mealOrderId: 'order_U6mcYV7ldLEvok',
+                    mealOrderIds: ['order_U6mcYV7ldLEvok'],
+                    mealPaymentId: 'pay_U6mcfuLBPm02Yv',
+                    mealPaymentMode: 'Online',
+                    mealPaymentStatus: 'Paid',
+                    mealPaidAt: new Date('2026-12-01T12:31:00.000Z'),
+                    mealCollectedBy: 'Razorpay Auto-Sync Cron',
+                    mealPlan: [
+                        { date: '2026-12-01', breakfast: false, lunch: false, dinner: true, amount: 100 },
+                        { date: '2026-12-02', breakfast: true, lunch: true, dinner: true, amount: 250 },
+                        { date: '2026-12-03', breakfast: true, lunch: true, dinner: true, amount: 250 },
+                        { date: '2026-12-04', breakfast: true, lunch: true, dinner: true, amount: 250 },
+                        { date: '2026-12-05', breakfast: true, lunch: true, dinner: false, amount: 150 }
+                    ]
+                }
+            ],
+            coaches: []
+        });
+
+        FoodToken.find = () => createChainableQuery([]);
+        Payment.find = () => createChainableQuery([
+            {
+                orderId: 'order_U6mcYV7ldLEvok',
+                paymentId: 'pay_U6mcfuLBPm02Yv',
+                status: 'PAID',
+                gateway: 'RAZORPAY',
+                actualAmount: 350,
+                chargedAmount: 350,
+                paidAt: new Date('2026-12-01T12:31:00.000Z'),
+                playersSummary: [
+                    {
+                        playerName: 'Duppala Tarakeswara rao',
+                        aiuId: 'AIU-JNTUGV-01',
+                        mobileNo: '9000011111',
+                        actualAmount: 350,
+                        mealKeys: paidKeys
+                    }
+                ]
+            }
+        ]);
+
+        const req = { user: { id: userId }, protocol: 'https', get: () => 'example.com' };
+        const res = createMockRes();
+        await authController.getDashboard(req, res);
+
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.mealPayment.paid, true);
+        assert.equal(res.body.mealPayment.partial, true);
+        assert.equal(res.body.mealPayment.status, 'Partial');
+        assert.equal(res.body.mealPayment.amount, 350);
+        assert.equal(res.body.mealPayment.paidAmount, 350);
+        assert.equal(res.body.mealPayment.totalAmount, 1000);
+        assert.equal(res.body.mealPayment.remainingAmount, 650);
+        assert.equal(res.body.mealPayment.paidMealsCount, 4);
+        assert.equal(res.body.mealPayment.optedMealsCount, 12);
+    });
+
+    test('authController.getDashboard marks stale cron false-positive player as Pending with ₹0 paid instead of Paid', async () => {
+        const regId = new mongoose.Types.ObjectId();
+        const playerId = new mongoose.Types.ObjectId();
+        const userId = new mongoose.Types.ObjectId();
+
+        User.findById = () => createChainableQuery({
+            _id: userId,
+            name: 'Stale False Positive Player',
+            username: '9000022222',
+            mobile: '9000022222',
+            role: 'player',
+            participantType: 'player',
+            registrationId: regId,
+            participantId: playerId,
+            save: async () => ({})
+        });
+
+        Registration.findById = () => createChainableQuery({
+            _id: regId,
+            createdAt: new Date('2026-12-01T10:00:00.000Z'),
+            universityName: 'Sample University',
+            cautionDeposit: { paid: false, amount: 0 },
+            players: [
+                {
+                    _id: playerId,
+                    playerName: 'Stale False Positive Player',
+                    mobileNo: '9000022222',
+                    foodWilling: 'Yes',
+                    mealTotalAmount: 1000,
+                    mealPaidAmount: 0,
+                    mealPaymentMode: 'Online',
+                    mealPaymentStatus: 'Paid',
+                    mealCollectedBy: 'Razorpay Auto-Sync Cron',
+                    mealPaidAt: new Date('2026-11-30T10:00:00.000Z'),
+                    mealPlan: []
+                }
+            ],
+            coaches: []
+        });
+
+        FoodToken.find = () => createChainableQuery([]);
+        Payment.find = () => createChainableQuery([]);
+
+        const req = { user: { id: userId }, protocol: 'https', get: () => 'example.com' };
+        const res = createMockRes();
+        await authController.getDashboard(req, res);
+
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.mealPayment.paid, false);
+        assert.equal(res.body.mealPayment.partial, false);
+        assert.equal(res.body.mealPayment.status, 'Pending');
+        assert.equal(res.body.mealPayment.amount, 1000);
+        assert.equal(res.body.mealPayment.paidAmount, 0);
+        assert.equal(res.body.mealPayment.remainingAmount, 1000);
+    });
+
+    test('authController.getDashboard dynamically accumulates future Razorpay payments (₹350 + ₹750 = ₹1100) and updates latest Order/Payment IDs', async () => {
+        const regId = new mongoose.Types.ObjectId();
+        const playerId = new mongoose.Types.ObjectId();
+        const userId = new mongoose.Types.ObjectId();
+
+        User.findById = () => createChainableQuery({
+            _id: userId,
+            name: 'Duppala Tarakeswara rao',
+            username: '9000011111',
+            mobile: '9000011111',
+            role: 'player',
+            participantType: 'player',
+            registrationId: regId,
+            participantId: playerId,
+            save: async () => ({})
+        });
+
+        const firstKeys = ['2026-12-01_Dinner', '2026-12-02_Breakfast', '2026-12-02_Lunch', '2026-12-02_Dinner'];
+        const secondKeys = [
+            '2026-12-03_Breakfast', '2026-12-03_Lunch', '2026-12-03_Dinner',
+            '2026-12-04_Breakfast', '2026-12-04_Lunch', '2026-12-04_Dinner',
+            '2026-12-05_Breakfast', '2026-12-05_Lunch', '2026-12-05_Dinner' // extra ₹100 dinner
+        ];
+
+        Registration.findById = () => createChainableQuery({
+            _id: regId,
+            createdAt: new Date('2026-12-01T10:00:00.000Z'),
+            universityName: 'Jawaharlal Nehru Technological University Gurajada Vizianagaram-Andhra Pradesh',
+            cautionDeposit: { paid: false, amount: 0 },
+            players: [
+                {
+                    _id: playerId,
+                    playerName: 'Duppala Tarakeswara rao',
+                    aiuId: 'AIU-JNTUGV-01',
+                    mobileNo: '9000011111',
+                    foodWilling: 'Yes',
+                    mealTotalAmount: 1000,
+                    mealPaidAmount: 350,
+                    paidMealKeys: firstKeys,
+                    mealOrderId: 'order_U6mcYV7ldLEvok',
+                    mealOrderIds: ['order_U6mcYV7ldLEvok', 'order_U6secondOrder99'],
+                    mealPaymentId: 'pay_U6mcfuLBPm02Yv',
+                    mealPaymentMode: 'Online',
+                    mealPaymentStatus: 'Paid',
+                    mealPaidAt: new Date('2026-12-01T12:31:00.000Z'),
+                    mealPlan: []
+                }
+            ],
+            coaches: []
+        });
+
+        FoodToken.find = () => createChainableQuery([]);
+        Payment.find = () => createChainableQuery([
+            {
+                orderId: 'order_U6secondOrder99',
+                paymentId: 'pay_U6secondPay99',
+                status: 'PAID',
+                gateway: 'RAZORPAY',
+                actualAmount: 750,
+                chargedAmount: 750,
+                paidAt: new Date('2026-12-02T14:00:00.000Z'),
+                playersSummary: [
+                    {
+                        playerName: 'Duppala Tarakeswara rao',
+                        aiuId: 'AIU-JNTUGV-01',
+                        mobileNo: '9000011111',
+                        actualAmount: 750,
+                        paidMealKeys: secondKeys
+                    }
+                ]
+            },
+            {
+                orderId: 'order_U6mcYV7ldLEvok',
+                paymentId: 'pay_U6mcfuLBPm02Yv',
+                status: 'PAID',
+                gateway: 'RAZORPAY',
+                actualAmount: 350,
+                chargedAmount: 350,
+                paidAt: new Date('2026-12-01T12:31:00.000Z'),
+                playersSummary: [
+                    {
+                        playerName: 'Duppala Tarakeswara rao',
+                        aiuId: 'AIU-JNTUGV-01',
+                        mobileNo: '9000011111',
+                        actualAmount: 350,
+                        paidMealKeys: firstKeys
+                    }
+                ]
+            }
+        ]);
+
+        const req = { user: { id: userId }, protocol: 'https', get: () => 'example.com' };
+        const res = createMockRes();
+        await authController.getDashboard(req, res);
+
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.mealPayment.paid, true);
+        assert.equal(res.body.mealPayment.amount, 1100);
+        assert.equal(res.body.mealPayment.paidAmount, 1100);
+        assert.equal(res.body.mealPayment.paidMealsCount, 13);
+        assert.equal(res.body.mealPayment.orderId, 'order_U6secondOrder99');
+        assert.equal(res.body.mealPayment.paymentId, 'pay_U6secondPay99');
+    });
+
     test('confirmPayment expands mealTotalAmount cleanly when an already-Paid player pays for an extra un-opted coupon', async () => {
         const regId = new mongoose.Types.ObjectId();
         const playerId = new mongoose.Types.ObjectId();
