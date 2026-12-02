@@ -5,6 +5,7 @@ const mongoose = require('mongoose');
 const Payment = require('../models/Payment');
 const Registration = require('../models/Registration');
 const User = require('../models/User');
+const CautionDeposit = require('../models/CautionDeposit');
 const { FoodToken } = require('../models/FoodToken');
 const paymentController = require('../controllers/paymentController');
 const foodTokenController = require('../controllers/foodTokenController');
@@ -42,7 +43,10 @@ describe('Payment -> FoodTokens synchronization', () => {
         regFindById: Registration.findById,
         regFindOne: Registration.findOne,
         userFindById: User.findById,
+        cautionFind: CautionDeposit.find,
         tokenFind: FoodToken.find,
+        tokenAggregate: FoodToken.aggregate,
+        tokenExists: FoodToken.exists,
         tokenCreate: FoodToken.create,
         tokenUpdateOne: FoodToken.updateOne,
         fetch: global.fetch,
@@ -58,7 +62,10 @@ describe('Payment -> FoodTokens synchronization', () => {
         Registration.findById = originals.regFindById;
         Registration.findOne = originals.regFindOne;
         User.findById = originals.userFindById;
+        CautionDeposit.find = originals.cautionFind;
         FoodToken.find = originals.tokenFind;
+        FoodToken.aggregate = originals.tokenAggregate;
+        FoodToken.exists = originals.tokenExists;
         FoodToken.create = originals.tokenCreate;
         FoodToken.updateOne = originals.tokenUpdateOne;
         global.fetch = originals.fetch;
@@ -71,7 +78,10 @@ describe('Payment -> FoodTokens synchronization', () => {
         Registration.findById = originals.regFindById;
         Registration.findOne = originals.regFindOne;
         User.findById = originals.userFindById;
+        CautionDeposit.find = originals.cautionFind;
         FoodToken.find = originals.tokenFind;
+        FoodToken.aggregate = originals.tokenAggregate;
+        FoodToken.exists = originals.tokenExists;
         FoodToken.create = originals.tokenCreate;
         FoodToken.updateOne = originals.tokenUpdateOne;
         global.fetch = originals.fetch;
@@ -940,5 +950,326 @@ describe('Payment -> FoodTokens synchronization', () => {
         assert.equal(regDoc.players[0].mealPaymentStatus, 'Partial');
         assert.equal(regDoc.players[0].mealPaidAmount, 350);
         assert.equal(regDoc.players[0].mealCollectedBy, 'Razorpay Online');
+    });
+
+    test('getStats computes date-wise and meal-wise Online/Offline amounts without breaking token counts', async () => {
+        const regId = new mongoose.Types.ObjectId();
+        const mixedPlayerId = new mongoose.Types.ObjectId();
+        const offlinePlayerId = new mongoose.Types.ObjectId();
+
+        let aggCall = 0;
+        FoodToken.aggregate = async () => {
+            aggCall++;
+            if (aggCall === 1) {
+                return [
+                    { _id: { mealType: 'Lunch', status: 'ISSUED' }, count: 1 },
+                    { _id: { mealType: 'Dinner', status: 'REDEEMED' }, count: 1 },
+                    { _id: { mealType: 'Breakfast', status: 'ISSUED' }, count: 1 }
+                ];
+            }
+            return [
+                { _id: { mealDate: '2026-12-01', mealType: 'Lunch', status: 'ISSUED' }, count: 1 },
+                { _id: { mealDate: '2026-12-01', mealType: 'Dinner', status: 'REDEEMED' }, count: 1 },
+                { _id: { mealDate: '2026-12-02', mealType: 'Breakfast', status: 'ISSUED' }, count: 1 }
+            ];
+        };
+
+        FoodToken.find = () => createChainableQuery([
+            { personType: 'PLAYER', personRef: mixedPlayerId, mealDate: '2026-12-01', mealType: 'Lunch' },
+            { personType: 'PLAYER', personRef: mixedPlayerId, mealDate: '2026-12-01', mealType: 'Dinner' },
+            { personType: 'PLAYER', personRef: offlinePlayerId, mealDate: '2026-12-02', mealType: 'Breakfast' }
+        ]);
+
+        Payment.find = () => createChainableQuery([
+            {
+                orderId: 'order_mixed_online',
+                registrationId: regId,
+                universityName: 'Test University',
+                status: 'PAID',
+                gateway: 'RAZORPAY',
+                playersSummary: [
+                    {
+                        playerName: 'Mixed Player',
+                        aiuId: 'AIU-MIX-1',
+                        mobileNo: '9999999901',
+                        actualAmount: 100,
+                        paidMealKeys: ['2026-12-01_Lunch']
+                    }
+                ]
+            }
+        ]);
+
+        Registration.find = () => createChainableQuery([
+            {
+                _id: regId,
+                universityName: 'Test University',
+                createdAt: new Date('2026-12-01T00:00:00Z'),
+                players: [
+                    {
+                        _id: mixedPlayerId,
+                        playerName: 'Mixed Player',
+                        aiuId: 'AIU-MIX-1',
+                        mobileNo: '9999999901',
+                        foodWilling: 'Yes',
+                        mealPaymentMode: 'Offline',
+                        mealPaymentStatus: 'Paid',
+                        mealTotalAmount: 200,
+                        mealPaidAmount: 200,
+                        paidMealKeys: ['2026-12-01_Lunch', '2026-12-01_Dinner'],
+                        mealOrderIds: ['order_mixed_online']
+                    },
+                    {
+                        _id: offlinePlayerId,
+                        playerName: 'Offline Player',
+                        aiuId: 'AIU-OFF-2',
+                        mobileNo: '9999999902',
+                        foodWilling: 'Yes',
+                        mealPaymentMode: 'Offline',
+                        mealPaymentStatus: 'Paid',
+                        mealTotalAmount: 50,
+                        mealPaidAmount: 50,
+                        paidMealKeys: ['2026-12-02_Breakfast']
+                    }
+                ]
+            }
+        ]);
+
+        const res = createMockRes();
+        await foodTokenController.getStats({ query: {} }, res);
+
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.overall.totalIssued, 2);
+        assert.equal(res.body.overall.totalRedeemed, 1);
+        assert.equal(res.body.overall.totalActive, 3);
+        assert.equal(res.body.overall.onlineAmount, 100);
+        assert.equal(res.body.overall.offlineAmount, 150);
+
+        const day1 = res.body.byDate.find(d => d.date === '2026-12-01');
+        assert.ok(day1);
+        assert.equal(day1.totalTokens, 2);
+        assert.equal(day1.onlineAmount, 100);
+        assert.equal(day1.offlineAmount, 100);
+        assert.equal(day1.lunch.onlineAmount, 100);
+        assert.equal(day1.lunch.offlineAmount, 0);
+        assert.equal(day1.dinner.onlineAmount, 0);
+        assert.equal(day1.dinner.offlineAmount, 100);
+
+        const day2 = res.body.byDate.find(d => d.date === '2026-12-02');
+        assert.ok(day2);
+        assert.equal(day2.totalTokens, 1);
+        assert.equal(day2.onlineAmount, 0);
+        assert.equal(day2.offlineAmount, 50);
+        assert.equal(day2.breakfast.onlineAmount, 0);
+        assert.equal(day2.breakfast.offlineAmount, 50);
+    });
+
+    test('getAllPayments and getStats tally 100% across partial offline, orphaned online flags, and mixed online+offline payments', async () => {
+        const regId = new mongoose.Types.ObjectId();
+        const partialOfflinePlayerId = new mongoose.Types.ObjectId();
+        const orphanedOnlinePlayerId = new mongoose.Types.ObjectId();
+        const onlineLegacyCappedPlayerId = new mongoose.Types.ObjectId();
+        const mixedPlayerId = new mongoose.Types.ObjectId();
+
+        const regData = [
+            {
+                _id: regId,
+                universityName: 'Tally University',
+                createdAt: new Date('2026-12-01T00:00:00Z'),
+                updatedAt: new Date('2026-12-01T10:00:00Z'),
+                players: [
+                    // 1. Player opted 5 days (1250), paid Offline ONLY for 1 day Lunch+Dinner (₹200) with mealTotalAmount=0 and inherited dates
+                    {
+                        _id: partialOfflinePlayerId,
+                        playerName: 'Partial Desk Player',
+                        aiuId: 'AIU-T-1',
+                        mobileNo: '9888888801',
+                        foodWilling: 'Yes',
+                        mealPaymentMode: 'Offline',
+                        mealPaymentStatus: 'Partial',
+                        mealTotalAmount: 0,
+                        mealPaidAmount: 200,
+                        paidMealKeys: ['2026-12-01_Lunch', '2026-12-01_Dinner']
+                    },
+                    // 2. Player marked Online/Paid without ANY Razorpay Payment doc (phantom ₹250 should NOT count in Payments or FoodTokens Online)
+                    {
+                        _id: orphanedOnlinePlayerId,
+                        playerName: 'Orphaned Online Player',
+                        aiuId: 'AIU-T-2',
+                        mobileNo: '9888888802',
+                        foodWilling: 'Yes',
+                        mealPaymentMode: 'Online',
+                        mealPaymentStatus: 'Paid',
+                        mealTotalAmount: 250,
+                        mealPaidAmount: 250
+                    },
+                    // 3. Player paid ₹100 legacy Online order (empty paidMealKeys), somehow has ₹150 of tokens issued -> capped at ₹100
+                    {
+                        _id: onlineLegacyCappedPlayerId,
+                        playerName: 'Legacy Online Player',
+                        aiuId: 'AIU-T-3',
+                        mobileNo: '9888888803',
+                        foodWilling: 'Yes',
+                        arrivalDate: '2026-12-01',
+                        departureDate: '2026-12-01',
+                        mealPaymentMode: 'Online',
+                        mealPaymentStatus: 'Paid',
+                        mealTotalAmount: 100,
+                        mealPaidAmount: 100,
+                        mealOrderIds: ['order_legacy_100']
+                    },
+                    // 4. Mixed player: ₹100 Online + ₹100 remaining Offline -> Total ₹200 (never double counted)
+                    {
+                        _id: mixedPlayerId,
+                        playerName: 'Mixed Split Player',
+                        aiuId: 'AIU-T-4',
+                        mobileNo: '9888888804',
+                        foodWilling: 'Yes',
+                        arrivalDate: '2026-12-01',
+                        departureDate: '2026-12-02',
+                        mealPaymentMode: 'Offline',
+                        mealPaymentStatus: 'Paid',
+                        mealTotalAmount: 200,
+                        mealPaidAmount: 200,
+                        paidMealKeys: ['2026-12-01_Lunch', '2026-12-02_Lunch'],
+                        mealOrderIds: ['order_mixed_100']
+                    }
+                ]
+            }
+        ];
+
+        const paymentDocs = [
+            {
+                orderId: 'order_legacy_100',
+                registrationId: regId,
+                universityName: 'Tally University',
+                status: 'PAID',
+                gateway: 'RAZORPAY',
+                actualAmount: 100,
+                chargedAmount: 100,
+                playersSummary: [
+                    {
+                        playerName: 'Legacy Online Player',
+                        aiuId: 'AIU-T-3',
+                        mobileNo: '9888888803',
+                        actualAmount: 100,
+                        paidMealKeys: []
+                    }
+                ]
+            },
+            {
+                orderId: 'order_mixed_100',
+                registrationId: regId,
+                universityName: 'Tally University',
+                status: 'PAID',
+                gateway: 'RAZORPAY',
+                actualAmount: 100,
+                chargedAmount: 100,
+                playersSummary: [
+                    {
+                        playerName: 'Mixed Split Player',
+                        aiuId: 'AIU-T-4',
+                        mobileNo: '9888888804',
+                        actualAmount: 100,
+                        paidMealKeys: ['2026-12-01_Lunch']
+                    }
+                ]
+            }
+        ];
+
+        Payment.find = () => createChainableQuery(paymentDocs);
+        Registration.find = () => createChainableQuery(regData);
+        Registration.findById = () => createChainableQuery(null);
+        Registration.findOne = () => createChainableQuery(null);
+        CautionDeposit.find = () => createChainableQuery([]);
+
+        const paymentsRes = createMockRes();
+        await paymentController.getAllPayments({}, paymentsRes);
+        assert.equal(paymentsRes.statusCode, 200);
+        assert.equal(paymentsRes.body.summary.foodTokenOnline.totalAmount, 200);
+        assert.equal(paymentsRes.body.summary.foodTokenOffline.paidTotal, 300);
+
+        let aggCall = 0;
+        FoodToken.aggregate = async () => {
+            aggCall++;
+            if (aggCall === 1) {
+                return [
+                    { _id: { mealType: 'Breakfast', status: 'ISSUED' }, count: 2 },
+                    { _id: { mealType: 'Lunch', status: 'ISSUED' }, count: 4 },
+                    { _id: { mealType: 'Dinner', status: 'ISSUED' }, count: 1 }
+                ];
+            }
+            return [
+                { _id: { mealDate: '2026-12-01', mealType: 'Breakfast', status: 'ISSUED' }, count: 2 },
+                { _id: { mealDate: '2026-12-01', mealType: 'Lunch', status: 'ISSUED' }, count: 3 },
+                { _id: { mealDate: '2026-12-01', mealType: 'Dinner', status: 'ISSUED' }, count: 1 },
+                { _id: { mealDate: '2026-12-02', mealType: 'Lunch', status: 'ISSUED' }, count: 1 }
+            ];
+        };
+        FoodToken.find = () => createChainableQuery([
+            { personType: 'PLAYER', personRef: partialOfflinePlayerId, mealDate: '2026-12-01', mealType: 'Lunch' },
+            { personType: 'PLAYER', personRef: partialOfflinePlayerId, mealDate: '2026-12-01', mealType: 'Dinner' },
+            { personType: 'PLAYER', personRef: orphanedOnlinePlayerId, mealDate: '2026-12-01', mealType: 'Breakfast' },
+            { personType: 'PLAYER', personRef: onlineLegacyCappedPlayerId, mealDate: '2026-12-01', mealType: 'Breakfast' },
+            { personType: 'PLAYER', personRef: onlineLegacyCappedPlayerId, mealDate: '2026-12-01', mealType: 'Lunch' },
+            { personType: 'PLAYER', personRef: mixedPlayerId, mealDate: '2026-12-01', mealType: 'Lunch' },
+            { personType: 'PLAYER', personRef: mixedPlayerId, mealDate: '2026-12-02', mealType: 'Lunch' }
+        ]);
+
+        const statsRes = createMockRes();
+        await foodTokenController.getStats({ query: {} }, statsRes);
+        assert.equal(statsRes.statusCode, 200);
+        // Online in FoodTokens matches Payments Online (₹200) and never exceeds ₹100 cap on legacy player
+        assert.equal(statsRes.body.overall.onlineAmount, paymentsRes.body.summary.foodTokenOnline.totalAmount);
+        // Offline in FoodTokens matches Payments Offline (₹300: ₹200 partial + ₹100 mixed remaining)
+        assert.equal(statsRes.body.overall.offlineAmount, paymentsRes.body.summary.foodTokenOffline.paidTotal);
+    });
+
+    test('issueDayTokens issues only paid coupons and skips unpaid meals for a player who paid only for selected coupons', async () => {
+        const regId = new mongoose.Types.ObjectId();
+        const playerId = new mongoose.Types.ObjectId();
+        const originalSave = FoodToken.prototype.save;
+        const savedMeals = [];
+        FoodToken.prototype.save = async function () {
+            savedMeals.push(`${this.mealDate}_${this.mealType}`);
+            return this;
+        };
+
+        try {
+            Registration.findOne = () => createChainableQuery({
+                _id: regId,
+                universityName: 'Partial Day University',
+                createdAt: new Date('2026-12-01T00:00:00Z'),
+                players: [
+                    {
+                        _id: playerId,
+                        playerName: 'Two Meal Player',
+                        mobileNo: '9777777701',
+                        foodWilling: 'Yes',
+                        mealPaymentMode: 'Offline',
+                        mealPaymentStatus: 'Partial',
+                        paidMealKeys: ['2026-12-01_Lunch']
+                    }
+                ]
+            });
+
+            FoodToken.find = () => createChainableQuery([]);
+            FoodToken.exists = async () => false;
+
+            const partialRes = createMockRes();
+            await foodTokenController.issueDayTokens({
+                user: { username: 'admin' },
+                body: {
+                    personType: 'PLAYER',
+                    personRef: String(playerId),
+                    mealDate: '2026-12-01'
+                }
+            }, partialRes);
+
+            assert.equal(partialRes.statusCode, 200);
+            assert.equal(partialRes.body.newlyIssuedCount, 1);
+            assert.deepEqual(savedMeals, ['2026-12-01_Lunch']);
+        } finally {
+            FoodToken.prototype.save = originalSave;
+        }
     });
 });

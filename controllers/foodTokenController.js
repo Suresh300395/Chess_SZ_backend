@@ -8,7 +8,7 @@ const {
     isStaleCronFalsePositivePlayer,
     isPartialCronOverwritePlayer
 } = require('./paymentController');
-const { MEAL_TYPES, EVENT_NAME, getTodayString, isMealTokenExpired, calculateMealPlanPricing } = require('../config/mealConfig');
+const { MEAL_TYPES, MEAL_PRICES, EVENT_NAME, getTodayString, isMealTokenExpired, calculateMealPlanPricing, sumMealKeysAmount } = require('../config/mealConfig');
 
 // Helper to safely get Socket.io instance
 const emitSocketUpdate = () => {
@@ -831,6 +831,8 @@ exports.issueDayTokens = async (req, res) => {
 
         // Look up participant snapshot
         let snapshot = null;
+        let player = null;
+        let regCreatedAt = null;
         if (personType === 'PLAYER' || personType === 'COACH' || personType === 'MANAGER') {
             const reg = await Registration.findOne({
                 $or: [
@@ -843,8 +845,9 @@ exports.issueDayTokens = async (req, res) => {
                 return res.status(404).json({ message: 'Participant not found in registrations' });
             }
 
-            const player = reg.players?.find(p => p._id.toString() === personRef.toString());
-            const coach = reg.coaches?.find(c => c._id.toString() === personRef.toString());
+            regCreatedAt = reg.createdAt;
+            player = reg.players?.find(p => p._id.toString() === personRef.toString()) || null;
+            const coach = reg.coaches?.find(c => c._id.toString() === personRef.toString()) || null;
             const person = player || coach;
 
             if (!person) {
@@ -905,6 +908,10 @@ exports.issueDayTokens = async (req, res) => {
                     printCount: tokenDoc.printCount
                 });
             } else {
+                // Never issue unpaid player tokens when player paid only for selected days/coupons
+                if (personType === 'PLAYER' && !isPlayerCouponPaid(player, regCreatedAt, mealDate, mealType)) {
+                    continue;
+                }
                 // Skip issuing if participant has not opted for this meal on this date
                 if (personType === 'PLAYER' && Array.isArray(player?.mealPlan) && player.mealPlan.length > 0) {
                     const dayMealPlan = player.mealPlan.find(m => m && (m.date === mealDate || m.mealDate === mealDate));
@@ -1163,7 +1170,12 @@ exports.getStats = async (req, res) => {
 
         const hasMatch = Object.keys(matchStage).length > 0;
 
-        const [statsAgg, dateAgg] = await Promise.all([
+        const activeTokenMatch = {
+            ...matchStage,
+            status: { $ne: 'CANCELLED' }
+        };
+
+        const [statsAgg, dateAgg, activeTokens, paidRazorpayOrders] = await Promise.all([
             FoodToken.aggregate([
                 ...(hasMatch ? [{ $match: matchStage }] : []),
                 {
@@ -1184,8 +1196,144 @@ exports.getStats = async (req, res) => {
                 {
                     $sort: { '_id.mealDate': 1 }
                 }
-            ])
+            ]),
+            FoodToken.find(activeTokenMatch)
+                .select('personType personRef mealType mealDate')
+                .lean()
+                .catch(() => []),
+            Payment.find({ gateway: 'RAZORPAY', status: 'PAID' })
+                .select('orderId registrationId universityName actualAmount chargedAmount playersSummary')
+                .lean()
+                .catch(() => [])
         ]);
+
+        // Index active player refs so we only load matching registrations
+        const activePlayerRefs = [];
+        const seenPlayerRefIds = new Set();
+        for (const t of (Array.isArray(activeTokens) ? activeTokens : [])) {
+            if (t && t.personType === 'PLAYER' && t.personRef) {
+                const refStr = String(t.personRef);
+                if (!seenPlayerRefIds.has(refStr)) {
+                    seenPlayerRefIds.add(refStr);
+                    activePlayerRefs.push(t.personRef);
+                }
+            }
+        }
+
+        const registrations = activePlayerRefs.length > 0
+            ? await Registration.find({ 'players._id': { $in: activePlayerRefs } })
+                .select('createdAt universityName players')
+                .lean()
+                .catch(() => [])
+            : [];
+
+        const paidOrdersByOrderId = new Map();
+        const paidOrdersByRegId = new Map();
+        const paidOrdersByUni = new Map();
+        for (const ord of (Array.isArray(paidRazorpayOrders) ? paidRazorpayOrders : [])) {
+            if (ord?.orderId) {
+                paidOrdersByOrderId.set(String(ord.orderId), ord);
+            }
+            if (ord?.registrationId) {
+                const regKey = String(ord.registrationId);
+                if (!paidOrdersByRegId.has(regKey)) paidOrdersByRegId.set(regKey, []);
+                paidOrdersByRegId.get(regKey).push(ord);
+            }
+            const uniKey = String(ord?.universityName || '').trim().toLowerCase();
+            if (uniKey) {
+                if (!paidOrdersByUni.has(uniKey)) paidOrdersByUni.set(uniKey, []);
+                paidOrdersByUni.get(uniKey).push(ord);
+            }
+        }
+
+        const playerPaymentLookup = new Map();
+        for (const reg of (Array.isArray(registrations) ? registrations : [])) {
+            const candidateOrders = [
+                ...(paidOrdersByRegId.get(String(reg._id)) || []),
+                ...(paidOrdersByUni.get(String(reg.universityName || '').trim().toLowerCase()) || [])
+            ];
+
+            for (const player of (reg.players || [])) {
+                const refStr = String(player?._id || '');
+                if (!refStr || !seenPlayerRefIds.has(refStr)) continue;
+
+                const staleFalsePositive = isStaleCronFalsePositivePlayer(player, reg.createdAt);
+                const partialCronOverwrite = !staleFalsePositive && isPartialCronOverwritePlayer(player);
+                const effMode = staleFalsePositive
+                    ? 'offline'
+                    : String(partialCronOverwrite ? 'Online' : (player.mealPaymentMode || '')).trim().toLowerCase();
+                const effStatus = staleFalsePositive
+                    ? 'pending'
+                    : String(partialCronOverwrite ? 'Partial' : (player.mealPaymentStatus || '')).trim().toLowerCase();
+                const effPaidKeys = staleFalsePositive
+                    ? new Set()
+                    : new Set(Array.isArray(player.paidMealKeys) ? player.paidMealKeys : []);
+
+                const linkedOrderIds = new Set([
+                    ...(Array.isArray(player.mealOrderIds) ? player.mealOrderIds : []),
+                    ...(player.mealOrderId ? [player.mealOrderId] : [])
+                ].filter(Boolean));
+
+                const matchedOrders = new Map();
+                for (const oid of linkedOrderIds) {
+                    const ord = paidOrdersByOrderId.get(String(oid));
+                    if (ord) matchedOrders.set(String(ord.orderId), ord);
+                }
+                for (const ord of candidateOrders) {
+                    if (ord && !matchedOrders.has(String(ord.orderId))) {
+                        if ((ord.playersSummary || []).some(ps => findMatchingRegistrationPlayer([player], ps))) {
+                            matchedOrders.set(String(ord.orderId), ord);
+                        }
+                    }
+                }
+
+                const onlineOrderKeys = new Set();
+                let hasLegacyFullOnlineOrder = false;
+                let onlineOrderAmountCap = 0;
+                for (const ord of matchedOrders.values()) {
+                    const summaries = Array.isArray(ord.playersSummary) ? ord.playersSummary : [];
+                    if (summaries.length > 0) {
+                        const ps = summaries.find(entry => findMatchingRegistrationPlayer([player], entry));
+                        const psKeys = Array.isArray(ps?.paidMealKeys) ? ps.paidMealKeys : [];
+                        if (ps) {
+                            const psKeysAmt = sumMealKeysAmount(psKeys);
+                            onlineOrderAmountCap += Number(ps.actualAmount || 0) || psKeysAmt;
+                            if (psKeys.length > 0) {
+                                psKeys.forEach(k => onlineOrderKeys.add(k));
+                            } else if (Number(player.mealTotalAmount || 0) <= 0 || Number(ps.actualAmount || 0) >= Number(player.mealTotalAmount || 0)) {
+                                hasLegacyFullOnlineOrder = true;
+                            }
+                        }
+                    } else if (linkedOrderIds.has(String(ord.orderId))) {
+                        onlineOrderAmountCap += Number(ord.actualAmount || ord.chargedAmount || 0);
+                        hasLegacyFullOnlineOrder = true;
+                    }
+                }
+
+                const paidKeysAmt = sumMealKeysAmount(Array.from(effPaidKeys));
+                let offlinePaidCap = 0;
+                if (effMode !== 'online') {
+                    const rawPaid = effStatus === 'paid'
+                        ? Math.max(Number(player.mealPaidAmount || 0), Number(player.mealTotalAmount || 0), paidKeysAmt)
+                        : Math.max(Number(player.mealPaidAmount || 0), paidKeysAmt);
+                    offlinePaidCap = Math.max(0, rawPaid - onlineOrderAmountCap);
+                }
+
+                playerPaymentLookup.set(refStr, {
+                    player,
+                    regCreatedAt: reg.createdAt,
+                    effMode,
+                    effStatus,
+                    effPaidKeys,
+                    onlineOrderKeys,
+                    hasLegacyFullOnlineOrder,
+                    onlineOrderAmountCap,
+                    offlinePaidCap,
+                    usedOnlineAmt: 0,
+                    usedOfflineAmt: 0
+                });
+            }
+        }
 
         // Build structured stats response
         const statsByMeal = {};
@@ -1194,7 +1342,9 @@ exports.getStats = async (req, res) => {
                 issued: 0,
                 redeemed: 0,
                 cancelled: 0,
-                total: 0
+                total: 0,
+                onlineAmount: 0,
+                offlineAmount: 0
             };
         }
 
@@ -1237,9 +1387,11 @@ exports.getStats = async (req, res) => {
                     totalRedeemed: 0,
                     totalCancelled: 0,
                     totalTokens: 0,
-                    breakfast: { issued: 0, redeemed: 0, total: 0 },
-                    lunch: { issued: 0, redeemed: 0, total: 0 },
-                    dinner: { issued: 0, redeemed: 0, total: 0 }
+                    onlineAmount: 0,
+                    offlineAmount: 0,
+                    breakfast: { issued: 0, redeemed: 0, total: 0, onlineAmount: 0, offlineAmount: 0 },
+                    lunch: { issued: 0, redeemed: 0, total: 0, onlineAmount: 0, offlineAmount: 0 },
+                    dinner: { issued: 0, redeemed: 0, total: 0, onlineAmount: 0, offlineAmount: 0 }
                 };
             }
 
@@ -1273,6 +1425,61 @@ exports.getStats = async (req, res) => {
             }
         }
 
+        // Accumulate Online vs Offline meal amounts for active (ISSUED + REDEEMED) player tokens
+        // Sorted deterministically and capped by actual verified Online/Offline paid amounts
+        const mealSortOrder = { Breakfast: 0, Lunch: 1, Dinner: 2 };
+        const sortedActiveTokens = (Array.isArray(activeTokens) ? [...activeTokens] : []).sort((a, b) => (
+            String(a?.mealDate || '').localeCompare(String(b?.mealDate || '')) ||
+            ((mealSortOrder[a?.mealType] ?? 9) - (mealSortOrder[b?.mealType] ?? 9))
+        ));
+
+        let overallOnlineAmount = 0;
+        let overallOfflineAmount = 0;
+        for (const token of sortedActiveTokens) {
+            if (!token || token.personType !== 'PLAYER' || !token.mealDate || !token.mealType) continue;
+            const info = playerPaymentLookup.get(String(token.personRef));
+            if (!info) continue;
+
+            const mealKey = String(token.mealType).toLowerCase();
+            const unitPrice = MEAL_PRICES[mealKey] || 0;
+            if (unitPrice <= 0) continue;
+
+            const couponKey = `${token.mealDate}_${token.mealType}`;
+            const isOnlineCoupon = info.onlineOrderKeys.has(couponKey) ||
+                (info.hasLegacyFullOnlineOrder && isPlayerCouponPaid(info.player, info.regCreatedAt, token.mealDate, token.mealType));
+
+            let channel = null;
+            let creditAmount = 0;
+            const remainingOnline = Math.max(0, info.onlineOrderAmountCap - info.usedOnlineAmt);
+            if (isOnlineCoupon && remainingOnline > 0) {
+                channel = 'onlineAmount';
+                creditAmount = Math.min(unitPrice, remainingOnline);
+                info.usedOnlineAmt += creditAmount;
+                overallOnlineAmount += creditAmount;
+            } else if (info.effMode !== 'online' && isPlayerCouponPaid(info.player, info.regCreatedAt, token.mealDate, token.mealType)) {
+                const remainingOffline = Math.max(0, info.offlinePaidCap - info.usedOfflineAmt);
+                if (remainingOffline > 0) {
+                    channel = 'offlineAmount';
+                    creditAmount = Math.min(unitPrice, remainingOffline);
+                    info.usedOfflineAmt += creditAmount;
+                    overallOfflineAmount += creditAmount;
+                }
+            }
+
+            if (channel && creditAmount > 0) {
+                const dObj = byDateMap[token.mealDate];
+                if (dObj) {
+                    dObj[channel] = (dObj[channel] || 0) + creditAmount;
+                    if (dObj[mealKey]) {
+                        dObj[mealKey][channel] = (dObj[mealKey][channel] || 0) + creditAmount;
+                    }
+                }
+                if (statsByMeal[token.mealType]) {
+                    statsByMeal[token.mealType][channel] = (statsByMeal[token.mealType][channel] || 0) + creditAmount;
+                }
+            }
+        }
+
         const byDate = Object.values(byDateMap).sort((a, b) => a.date.localeCompare(b.date));
 
         res.status(200).json({
@@ -1285,7 +1492,9 @@ exports.getStats = async (req, res) => {
                 totalIssued,
                 totalRedeemed,
                 totalCancelled,
-                totalActive: totalIssued + totalRedeemed
+                totalActive: totalIssued + totalRedeemed,
+                onlineAmount: overallOnlineAmount,
+                offlineAmount: overallOfflineAmount
             }
         });
     } catch (error) {

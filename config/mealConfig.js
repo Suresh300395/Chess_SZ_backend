@@ -148,6 +148,26 @@ const calculateMealPlanPricing = (mealPlan = [], foodWilling = 'Yes', arrivalDat
     return { mealPlan: pricedPlan, totalAmount };
 };
 
+const getMealKeyPrice = (mealKey) => {
+    if (!mealKey || typeof mealKey !== 'string') return 0;
+    const lastIdx = mealKey.lastIndexOf('_');
+    const type = (lastIdx >= 0 ? mealKey.substring(lastIdx + 1) : mealKey).trim().toLowerCase();
+    return MEAL_PRICES[type] || 0;
+};
+
+const sumMealKeysAmount = (mealKeys = []) => {
+    if (!Array.isArray(mealKeys) || mealKeys.length === 0) return 0;
+    let total = 0;
+    const seen = new Set();
+    for (const rawKey of mealKeys) {
+        const key = String(rawKey || '').trim();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        total += getMealKeyPrice(key);
+    }
+    return total;
+};
+
 module.exports = {
     MEAL_TYPES,
     MEAL_PRICES,
@@ -158,5 +178,7 @@ module.exports = {
     parseMealExpiryDateTime,
     isMealTokenExpired,
     getTodayString,
-    calculateMealPlanPricing
+    calculateMealPlanPricing,
+    getMealKeyPrice,
+    sumMealKeysAmount
 };

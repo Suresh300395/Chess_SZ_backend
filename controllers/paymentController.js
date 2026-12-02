@@ -3,7 +3,7 @@ const Payment = require('../models/Payment');
 const Registration = require('../models/Registration');
 const PlayerMapping = require('../models/PlayerMapping');
 const CautionDeposit = require('../models/CautionDeposit');
-const { calculateMealPlanPricing } = require('../config/mealConfig');
+const { calculateMealPlanPricing, sumMealKeysAmount } = require('../config/mealConfig');
 
 const getRazorpayCredentials = () => {
     const keyId = String(process.env.RAZORPAY_KEY_ID || '').trim();
@@ -335,29 +335,102 @@ exports.getAllPayments = async (req, res) => {
             .sort({ createdAt: -1 })
             .lean();
 
-        // 2. Offline food payments from Registration
+        // 2. Offline food payments from Registration (select createdAt too so stale-cron guard matches)
         const registrations = await Registration.find({ 'players.foodWilling': 'Yes' })
-            .select('universityName universityContact players updatedAt')
+            .select('universityName universityContact players createdAt updatedAt')
             .lean();
+
+        // Index PAID Razorpay orders so mixed Online + Offline payments are never double-counted
+        const paidOrdersByOrderId = new Map();
+        const paidOrdersByRegId = new Map();
+        const paidOrdersByUni = new Map();
+        for (const op of (Array.isArray(onlinePayments) ? onlinePayments : [])) {
+            if (!op || op.status !== 'PAID') continue;
+            if (op.orderId) paidOrdersByOrderId.set(String(op.orderId), op);
+            if (op.registrationId) {
+                const regKey = String(op.registrationId);
+                if (!paidOrdersByRegId.has(regKey)) paidOrdersByRegId.set(regKey, []);
+                paidOrdersByRegId.get(regKey).push(op);
+            }
+            const uniKey = String(op.universityName || '').trim().toLowerCase();
+            if (uniKey) {
+                if (!paidOrdersByUni.has(uniKey)) paidOrdersByUni.set(uniKey, []);
+                paidOrdersByUni.get(uniKey).push(op);
+            }
+        }
 
         const offlineFoodPayments = [];
         for (const reg of registrations) {
+            const teamArrivals = (reg.players || []).map(p => p.arrivalDate).filter(Boolean).sort();
+            const teamDepartures = (reg.players || []).map(p => p.departureDate).filter(Boolean).sort();
+            const fallbackArrival = teamArrivals[0] || '';
+            const fallbackDeparture = teamDepartures[teamDepartures.length - 1] || '';
+            const candidateOrders = [
+                ...(paidOrdersByRegId.get(String(reg._id)) || []),
+                ...(paidOrdersByUni.get(String(reg.universityName || '').trim().toLowerCase()) || [])
+            ];
+
             if (Array.isArray(reg.players)) {
                 for (const player of reg.players) {
                     if (player.foodWilling !== 'Yes') continue;
-                    const mode = (player.mealPaymentMode || '').toLowerCase();
+                    const staleFalsePositive = isStaleCronFalsePositivePlayer(player, reg.createdAt);
+                    const partialCronOverwrite = !staleFalsePositive && isPartialCronOverwritePlayer(player);
+                    const mode = staleFalsePositive
+                        ? 'offline'
+                        : (partialCronOverwrite ? 'online' : (player.mealPaymentMode || '').toLowerCase());
                     // Include if mode is Offline or empty/pending (not Online)
                     if (mode === 'offline' || mode === '') {
+                        const effArrival = player.arrivalDate || fallbackArrival;
+                        const effDeparture = player.departureDate || fallbackDeparture;
                         const priced = calculateMealPlanPricing(
                             player.mealPlan,
                             player.foodWilling,
-                            player.arrivalDate,
-                            player.departureDate
+                            effArrival,
+                            effDeparture
                         );
-                        const fullAmount = Number(player.mealTotalAmount) || priced.totalAmount || 0;
-                        const paidAmt = Math.min(fullAmount, Number(player.mealPaidAmount || 0));
-                        const isPaid = (player.mealPaymentStatus || '').toUpperCase() === 'PAID';
-                        const remainingAmt = isPaid ? 0 : Math.max(0, fullAmount - paidAmt);
+
+                        // Compute any portion of this player's meals already paid Online via Razorpay orders
+                        const linkedOrderIds = new Set([
+                            ...(Array.isArray(player.mealOrderIds) ? player.mealOrderIds : []),
+                            ...(player.mealOrderId ? [player.mealOrderId] : [])
+                        ].filter(Boolean));
+                        const matchedOrders = new Map();
+                        for (const oid of linkedOrderIds) {
+                            const ord = paidOrdersByOrderId.get(String(oid));
+                            if (ord) matchedOrders.set(String(ord.orderId), ord);
+                        }
+                        for (const ord of candidateOrders) {
+                            if (ord && !matchedOrders.has(String(ord.orderId))) {
+                                if ((ord.playersSummary || []).some(ps => findMatchingRegistrationPlayer([player], ps))) {
+                                    matchedOrders.set(String(ord.orderId), ord);
+                                }
+                            }
+                        }
+                        let onlinePaidViaOrders = 0;
+                        for (const ord of matchedOrders.values()) {
+                            const summaries = Array.isArray(ord.playersSummary) ? ord.playersSummary : [];
+                            if (summaries.length > 0) {
+                                const ps = summaries.find(entry => findMatchingRegistrationPlayer([player], entry));
+                                if (ps) {
+                                    const psKeysAmt = sumMealKeysAmount(ps.paidMealKeys);
+                                    onlinePaidViaOrders += Number(ps.actualAmount || 0) || psKeysAmt;
+                                }
+                            } else if (linkedOrderIds.has(String(ord.orderId))) {
+                                onlinePaidViaOrders += Number(ord.actualAmount || ord.chargedAmount || 0);
+                            }
+                        }
+
+                        const effPaidKeys = staleFalsePositive ? [] : (Array.isArray(player.paidMealKeys) ? player.paidMealKeys : []);
+                        const paidKeysAmt = sumMealKeysAmount(effPaidKeys);
+                        const fullAmount = Number(player.mealTotalAmount) || priced.totalAmount || paidKeysAmt || 0;
+                        const isPaid = !staleFalsePositive && (player.mealPaymentStatus || '').toUpperCase() === 'PAID';
+                        const rawPaidAmt = isPaid
+                            ? Math.max(Number(player.mealPaidAmount || 0), fullAmount, paidKeysAmt)
+                            : (staleFalsePositive ? 0 : Math.max(Number(player.mealPaidAmount || 0), paidKeysAmt));
+                        const offlinePaidAmt = Math.max(0, rawPaidAmt - onlinePaidViaOrders);
+                        const remainingAmt = isPaid ? 0 : Math.max(0, fullAmount - Math.max(rawPaidAmt, onlinePaidViaOrders));
+                        const statusLabel = isPaid ? 'PAID' : (offlinePaidAmt > 0 ? 'PARTIAL' : 'PENDING');
+
                         offlineFoodPayments.push({
                             _id: player._id,
                             registrationId: reg._id,
@@ -366,15 +439,15 @@ exports.getAllPayments = async (req, res) => {
                             mobileNo: player.mobileNo || '',
                             aiuId: player.aiuId || '',
                             gender: player.gender || '',
-                            mealTotalAmount: isPaid ? fullAmount : remainingAmt,
+                            mealTotalAmount: isPaid ? offlinePaidAmt : remainingAmt,
                             mealFullAmount: fullAmount,
-                            mealPaidAmount: isPaid ? fullAmount : paidAmt,
+                            mealPaidAmount: offlinePaidAmt,
                             mealDaysCount: (priced.mealPlan || []).length,
                             mealPaymentMode: 'Offline',
-                            mealPaymentStatus: isPaid ? 'PAID' : (paidAmt > 0 ? 'PARTIAL' : 'PENDING'),
-                            mealPaidAt: player.mealPaidAt || null,
-                            mealCollectedBy: player.mealCollectedBy || '',
-                            updatedAt: player.mealPaidAt || reg.updatedAt
+                            mealPaymentStatus: statusLabel,
+                            mealPaidAt: staleFalsePositive ? null : (player.mealPaidAt || null),
+                            mealCollectedBy: staleFalsePositive ? '' : (player.mealCollectedBy || ''),
+                            updatedAt: (staleFalsePositive ? null : player.mealPaidAt) || reg.updatedAt
                         });
                     }
                 }
