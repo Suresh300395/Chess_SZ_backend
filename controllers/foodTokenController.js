@@ -1202,30 +1202,15 @@ exports.getStats = async (req, res) => {
                 .lean()
                 .catch(() => []),
             Payment.find({ gateway: 'RAZORPAY', status: 'PAID' })
-                .select('orderId registrationId universityName actualAmount chargedAmount playersSummary')
+                .select('orderId registrationId universityName actualAmount chargedAmount paidAt createdAt playersSummary')
                 .lean()
                 .catch(() => [])
         ]);
 
-        // Index active player refs so we only load matching registrations
-        const activePlayerRefs = [];
-        const seenPlayerRefIds = new Set();
-        for (const t of (Array.isArray(activeTokens) ? activeTokens : [])) {
-            if (t && t.personType === 'PLAYER' && t.personRef) {
-                const refStr = String(t.personRef);
-                if (!seenPlayerRefIds.has(refStr)) {
-                    seenPlayerRefIds.add(refStr);
-                    activePlayerRefs.push(t.personRef);
-                }
-            }
-        }
-
-        const registrations = activePlayerRefs.length > 0
-            ? await Registration.find({ 'players._id': { $in: activePlayerRefs } })
-                .select('createdAt universityName players')
-                .lean()
-                .catch(() => [])
-            : [];
+        const registrations = await Registration.find({ 'players.foodWilling': 'Yes' })
+            .select('createdAt universityName players')
+            .lean()
+            .catch(() => []);
 
         const paidOrdersByOrderId = new Map();
         const paidOrdersByRegId = new Map();
@@ -1255,7 +1240,7 @@ exports.getStats = async (req, res) => {
 
             for (const player of (reg.players || [])) {
                 const refStr = String(player?._id || '');
-                if (!refStr || !seenPlayerRefIds.has(refStr)) continue;
+                if (!refStr || player.foodWilling !== 'Yes') continue;
 
                 const staleFalsePositive = isStaleCronFalsePositivePlayer(player, reg.createdAt);
                 const partialCronOverwrite = !staleFalsePositive && isPartialCronOverwritePlayer(player);
@@ -1329,6 +1314,8 @@ exports.getStats = async (req, res) => {
                     hasLegacyFullOnlineOrder,
                     onlineOrderAmountCap,
                     offlinePaidCap,
+                    matchedOrderIds: Array.from(matchedOrders.keys()),
+                    creditedCouponKeys: new Set(),
                     usedOnlineAmt: 0,
                     usedOfflineAmt: 0
                 });
@@ -1433,8 +1420,53 @@ exports.getStats = async (req, res) => {
             ((mealSortOrder[a?.mealType] ?? 9) - (mealSortOrder[b?.mealType] ?? 9))
         ));
 
+        const ensureDateBucket = (d) => {
+            if (!byDateMap[d]) {
+                byDateMap[d] = {
+                    date: d,
+                    totalIssued: 0,
+                    totalRedeemed: 0,
+                    totalCancelled: 0,
+                    totalTokens: 0,
+                    onlineAmount: 0,
+                    offlineAmount: 0,
+                    breakfast: { issued: 0, redeemed: 0, total: 0, onlineAmount: 0, offlineAmount: 0 },
+                    lunch: { issued: 0, redeemed: 0, total: 0, onlineAmount: 0, offlineAmount: 0 },
+                    dinner: { issued: 0, redeemed: 0, total: 0, onlineAmount: 0, offlineAmount: 0 }
+                };
+            }
+            return byDateMap[d];
+        };
+
+        const matchesDateFilter = (d) => {
+            if (!d) return false;
+            if (mealDate) return d === mealDate;
+            if (fromDate && d < fromDate) return false;
+            if (toDate && d > toDate) return false;
+            return true;
+        };
+
         let overallOnlineAmount = 0;
         let overallOfflineAmount = 0;
+        const orderAttributedAmount = new Map();
+
+        const recordOrderAttribution = (info, amount) => {
+            if (!amount || !Array.isArray(info.matchedOrderIds) || info.matchedOrderIds.length === 0) return;
+            let remaining = amount;
+            for (const oid of info.matchedOrderIds) {
+                if (remaining <= 0) break;
+                const ord = paidOrdersByOrderId.get(oid);
+                const ordCap = Number(ord?.actualAmount || ord?.chargedAmount || 0);
+                const used = orderAttributedAmount.get(oid) || 0;
+                const avail = Math.max(0, ordCap - used);
+                if (avail > 0) {
+                    const take = Math.min(remaining, avail);
+                    orderAttributedAmount.set(oid, used + take);
+                    remaining -= take;
+                }
+            }
+        };
+
         for (const token of sortedActiveTokens) {
             if (!token || token.personType !== 'PLAYER' || !token.mealDate || !token.mealType) continue;
             const info = playerPaymentLookup.get(String(token.personRef));
@@ -1456,6 +1488,7 @@ exports.getStats = async (req, res) => {
                 creditAmount = Math.min(unitPrice, remainingOnline);
                 info.usedOnlineAmt += creditAmount;
                 overallOnlineAmount += creditAmount;
+                recordOrderAttribution(info, creditAmount);
             } else if (info.effMode !== 'online' && isPlayerCouponPaid(info.player, info.regCreatedAt, token.mealDate, token.mealType)) {
                 const remainingOffline = Math.max(0, info.offlinePaidCap - info.usedOfflineAmt);
                 if (remainingOffline > 0) {
@@ -1467,17 +1500,99 @@ exports.getStats = async (req, res) => {
             }
 
             if (channel && creditAmount > 0) {
-                const dObj = byDateMap[token.mealDate];
-                if (dObj) {
-                    dObj[channel] = (dObj[channel] || 0) + creditAmount;
-                    if (dObj[mealKey]) {
-                        dObj[mealKey][channel] = (dObj[mealKey][channel] || 0) + creditAmount;
-                    }
+                info.creditedCouponKeys.add(couponKey);
+                const dObj = ensureDateBucket(token.mealDate);
+                dObj[channel] = (dObj[channel] || 0) + creditAmount;
+                if (dObj[mealKey]) {
+                    dObj[mealKey][channel] = (dObj[mealKey][channel] || 0) + creditAmount;
                 }
                 if (statsByMeal[token.mealType]) {
                     statsByMeal[token.mealType][channel] = (statsByMeal[token.mealType][channel] || 0) + creditAmount;
                 }
             }
+        }
+
+        // Credit paid meals for players whose FoodTokens have not been issued yet
+        for (const info of playerPaymentLookup.values()) {
+            const hasRemainingOnline = info.onlineOrderAmountCap - info.usedOnlineAmt > 0;
+            const hasRemainingOffline = info.effMode !== 'online' && (info.offlinePaidCap - info.usedOfflineAmt > 0);
+            if (!hasRemainingOnline && !hasRemainingOffline) continue;
+
+            const priced = calculateMealPlanPricing(
+                info.player.mealPlan,
+                'Yes',
+                info.player.arrivalDate,
+                info.player.departureDate
+            );
+            const planDays = Array.isArray(priced.mealPlan) ? priced.mealPlan : [];
+
+            for (const day of planDays) {
+                const d = day?.date;
+                if (!matchesDateFilter(d)) continue;
+
+                for (const mealType of MEAL_TYPES) {
+                    const mealKey = mealType.toLowerCase();
+                    if (day[mealKey] === false) continue;
+
+                    const couponKey = `${d}_${mealType}`;
+                    if (info.creditedCouponKeys.has(couponKey)) continue;
+
+                    const unitPrice = MEAL_PRICES[mealKey] || 0;
+                    if (unitPrice <= 0) continue;
+
+                    const isOnlineCoupon = info.onlineOrderKeys.has(couponKey) ||
+                        (info.hasLegacyFullOnlineOrder && isPlayerCouponPaid(info.player, info.regCreatedAt, d, mealType));
+
+                    let channel = null;
+                    let creditAmount = 0;
+                    const remainingOnline = Math.max(0, info.onlineOrderAmountCap - info.usedOnlineAmt);
+                    if (isOnlineCoupon && remainingOnline > 0) {
+                        channel = 'onlineAmount';
+                        creditAmount = Math.min(unitPrice, remainingOnline);
+                        info.usedOnlineAmt += creditAmount;
+                        overallOnlineAmount += creditAmount;
+                        recordOrderAttribution(info, creditAmount);
+                    } else if (info.effMode !== 'online' && isPlayerCouponPaid(info.player, info.regCreatedAt, d, mealType)) {
+                        const remainingOffline = Math.max(0, info.offlinePaidCap - info.usedOfflineAmt);
+                        if (remainingOffline > 0) {
+                            channel = 'offlineAmount';
+                            creditAmount = Math.min(unitPrice, remainingOffline);
+                            info.usedOfflineAmt += creditAmount;
+                            overallOfflineAmount += creditAmount;
+                        }
+                    }
+
+                    if (channel && creditAmount > 0) {
+                        info.creditedCouponKeys.add(couponKey);
+                        const dObj = ensureDateBucket(d);
+                        dObj[channel] = (dObj[channel] || 0) + creditAmount;
+                        if (dObj[mealKey]) {
+                            dObj[mealKey][channel] = (dObj[mealKey][channel] || 0) + creditAmount;
+                        }
+                        if (statsByMeal[mealType]) {
+                            statsByMeal[mealType][channel] = (statsByMeal[mealType][channel] || 0) + creditAmount;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Reconcile any remaining PAID Razorpay order amounts not yet linked to a Registration mealPlan
+        for (const ord of (Array.isArray(paidRazorpayOrders) ? paidRazorpayOrders : [])) {
+            const ordTotal = Number(ord?.actualAmount || ord?.chargedAmount || 0);
+            const used = orderAttributedAmount.get(String(ord?.orderId || '')) || 0;
+            const unattributed = Math.max(0, ordTotal - used);
+            if (unattributed <= 0) continue;
+
+            const refDate = ord.paidAt || ord.createdAt || new Date();
+            const istDate = new Date(new Date(refDate).getTime() + 5.5 * 60 * 60 * 1000)
+                .toISOString()
+                .slice(0, 10);
+            if (!matchesDateFilter(istDate)) continue;
+
+            const dObj = ensureDateBucket(istDate);
+            dObj.onlineAmount = (dObj.onlineAmount || 0) + unattributed;
+            overallOnlineAmount += unattributed;
         }
 
         const byDate = Object.values(byDateMap).sort((a, b) => a.date.localeCompare(b.date));
