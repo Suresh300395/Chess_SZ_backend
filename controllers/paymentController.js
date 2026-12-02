@@ -293,6 +293,16 @@ exports.verifyPayment = async (req, res) => {
         };
         await paymentDoc.save();
 
+        try {
+            const socket = require('../socket');
+            if (socket && socket.getIO()) {
+                socket.getIO().emit('foodTokenUpdated');
+                socket.getIO().emit('dataUpdated');
+            }
+        } catch (_) {
+            // Socket may not be initialized in tests
+        }
+
         return res.status(200).json({
             verified: true,
             orderId: paymentDoc.orderId,
