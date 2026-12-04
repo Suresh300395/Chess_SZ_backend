@@ -303,7 +303,8 @@ exports.getDashboard = async (req, res) => {
                     building: participant?.roomAllocation?.building || mappedAcc?.building || '',
                     universityName: reg?.universityName || participant?.university || '',
                     collectedBy: coachDeposit.collectedBy || '',
-                    paidAt: coachDeposit.paidAt
+                    paidAt: coachDeposit.paidAt,
+                    refundedAt: coachDeposit.refundedAt || null
                 };
             }
         } else {
@@ -336,7 +337,8 @@ exports.getDashboard = async (req, res) => {
                     roomNumber: reg.cautionDeposit.paidBy?.roomNumber || mappedAcc?.roomNumber || '',
                     building: mappedAcc?.hostelName || mappedAcc?.building || '',
                     universityName: reg.universityName || '',
-                    paidAt: reg.cautionDeposit.paidAt
+                    paidAt: reg.cautionDeposit.paidAt,
+                    refundedAt: reg.cautionDeposit.refundedAt || null
                 };
             }
         }
