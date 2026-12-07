@@ -1530,4 +1530,71 @@ describe('Payment -> FoodTokens synchronization', () => {
             FoodToken.prototype.save = originalSave;
         }
     });
+
+    test('getStats reconciles un-issued extra-date paidMealKeys, team fallback dates, and partial offline collections without keys so Offline total tallies 100% with getAllPayments', async () => {
+        const regId = new mongoose.Types.ObjectId();
+        const extraDatePlayerId = new mongoose.Types.ObjectId();
+        const teamFallbackPlayerId = new mongoose.Types.ObjectId();
+        const partialNoKeysPlayerId = new mongoose.Types.ObjectId();
+
+        const regData = [
+            {
+                _id: regId,
+                universityName: 'Reconcile Offline University',
+                createdAt: new Date('2026-12-01T00:00:00Z'),
+                updatedAt: new Date('2026-12-06T05:00:00Z'),
+                players: [
+                    {
+                        _id: extraDatePlayerId,
+                        playerName: 'Extra Date Offline Player',
+                        foodWilling: 'Yes',
+                        arrivalDate: '2026-12-01',
+                        departureDate: '2026-12-02',
+                        mealPaymentMode: 'Offline',
+                        mealPaymentStatus: 'Partial',
+                        mealPaidAmount: 100,
+                        paidMealKeys: ['2026-12-06_Dinner'] // outside arrival..departure and un-issued (₹100)
+                    },
+                    {
+                        _id: teamFallbackPlayerId,
+                        playerName: 'Fallback Date Full Paid Player',
+                        foodWilling: 'Yes',
+                        // Inherits arrivalDate='2026-12-01'..departureDate='2026-12-02' (₹500), mealTotalAmount unset
+                        mealPaymentMode: 'Offline',
+                        mealPaymentStatus: 'Paid',
+                        mealPlan: []
+                    },
+                    {
+                        _id: partialNoKeysPlayerId,
+                        playerName: 'Partial Offline No Keys Player',
+                        foodWilling: 'Yes',
+                        mealPaymentMode: 'Offline',
+                        mealPaymentStatus: 'Partial',
+                        mealPaidAmount: 200,
+                        mealPaidAt: new Date('2026-12-06T06:00:00Z')
+                    }
+                ]
+            }
+        ];
+
+        Payment.find = () => createChainableQuery([]);
+        Registration.find = () => createChainableQuery(regData);
+        CautionDeposit.find = () => createChainableQuery([]);
+
+        const paymentsRes = createMockRes();
+        await paymentController.getAllPayments({}, paymentsRes);
+        assert.equal(paymentsRes.statusCode, 200);
+        assert.equal(paymentsRes.body.summary.foodTokenOffline.paidTotal, 800);
+
+        FoodToken.aggregate = async () => [];
+        FoodToken.find = () => createChainableQuery([]);
+
+        const statsRes = createMockRes();
+        await foodTokenController.getStats({ query: {} }, statsRes);
+        assert.equal(statsRes.statusCode, 200);
+        assert.equal(statsRes.body.overall.offlineAmount, paymentsRes.body.summary.foodTokenOffline.paidTotal);
+        assert.equal(statsRes.body.overall.offlineAmount, 800);
+        const byDateSum = statsRes.body.byDate.reduce((s, d) => s + (d.offlineAmount || 0), 0);
+        assert.equal(byDateSum, 800);
+    });
 });

@@ -369,6 +369,33 @@ exports.getAllPayments = async (req, res) => {
             }
         }
 
+        // Optionally load issued FoodToken records when connected to live DB
+        const issuedTokensByPlayer = new Map();
+        try {
+            const mongoose = require('mongoose');
+            if (mongoose.connection?.readyState === 1) {
+                const FoodToken = require('../models/FoodToken');
+                const tokens = await FoodToken.find({
+                    personType: 'PLAYER',
+                    status: { $ne: 'CANCELLED' }
+                })
+                    .select('personRef mealDate mealType status')
+                    .lean();
+                for (const tk of (Array.isArray(tokens) ? tokens : [])) {
+                    const pKey = String(tk.personRef || '');
+                    if (!pKey) continue;
+                    if (!issuedTokensByPlayer.has(pKey)) issuedTokensByPlayer.set(pKey, []);
+                    issuedTokensByPlayer.get(pKey).push({
+                        mealDate: tk.mealDate || '',
+                        mealType: tk.mealType || '',
+                        status: tk.status || 'ISSUED'
+                    });
+                }
+            }
+        } catch (tkErr) {
+            console.warn('getAllPayments FoodToken lookup warning:', tkErr.message);
+        }
+
         const offlineFoodPayments = [];
         for (const reg of registrations) {
             const teamArrivals = (reg.players || []).map(p => p.arrivalDate).filter(Boolean).sort();
@@ -417,12 +444,17 @@ exports.getAllPayments = async (req, res) => {
                             }
                         }
                         let onlinePaidViaOrders = 0;
+                        const onlineOrderKeys = new Set();
                         for (const ord of matchedOrders.values()) {
                             const summaries = Array.isArray(ord.playersSummary) ? ord.playersSummary : [];
                             if (summaries.length > 0) {
                                 const ps = summaries.find(entry => findMatchingRegistrationPlayer([player], entry));
                                 if (ps) {
-                                    const psKeysAmt = sumMealKeysAmount(ps.paidMealKeys);
+                                    const psKeys = Array.isArray(ps.paidMealKeys)
+                                        ? ps.paidMealKeys
+                                        : (Array.isArray(ps.mealKeys) ? ps.mealKeys : []);
+                                    psKeys.forEach(k => k && onlineOrderKeys.add(String(k)));
+                                    const psKeysAmt = sumMealKeysAmount(psKeys);
                                     onlinePaidViaOrders += Number(ps.actualAmount || 0) || psKeysAmt;
                                 }
                             } else if (linkedOrderIds.has(String(ord.orderId))) {
@@ -431,6 +463,10 @@ exports.getAllPayments = async (req, res) => {
                         }
 
                         const effPaidKeys = staleFalsePositive ? [] : (Array.isArray(player.paidMealKeys) ? player.paidMealKeys : []);
+                        const issuedList = issuedTokensByPlayer.get(String(player._id)) || [];
+                        const issuedKeys = issuedList
+                            .filter(t => t.mealDate && t.mealType)
+                            .map(t => `${t.mealDate}_${t.mealType}`);
                         const paidKeysAmt = sumMealKeysAmount(effPaidKeys);
                         const fullAmount = Number(player.mealTotalAmount) || priced.totalAmount || paidKeysAmt || 0;
                         const isPaid = !staleFalsePositive && (player.mealPaymentStatus || '').toUpperCase() === 'PAID';
@@ -440,6 +476,22 @@ exports.getAllPayments = async (req, res) => {
                         const offlinePaidAmt = Math.max(0, rawPaidAmt - onlinePaidViaOrders);
                         const remainingAmt = isPaid ? 0 : Math.max(0, fullAmount - Math.max(rawPaidAmt, onlinePaidViaOrders));
                         const statusLabel = isPaid ? 'PAID' : (offlinePaidAmt > 0 ? 'PARTIAL' : 'PENDING');
+
+                        let offlinePaidKeys = effPaidKeys.filter(k => !onlineOrderKeys.has(String(k)));
+                        if (offlinePaidKeys.length === 0 && (isPaid || offlinePaidAmt > 0)) {
+                            if (issuedKeys.length > 0) {
+                                offlinePaidKeys = [...new Set(issuedKeys)].filter(k => !onlineOrderKeys.has(String(k)));
+                            } else if (isPaid) {
+                                const planKeys = [];
+                                for (const d of (priced.mealPlan || [])) {
+                                    if (!d || !d.date) continue;
+                                    if (d.breakfast !== false) planKeys.push(`${d.date}_Breakfast`);
+                                    if (d.lunch !== false) planKeys.push(`${d.date}_Lunch`);
+                                    if (d.dinner !== false) planKeys.push(`${d.date}_Dinner`);
+                                }
+                                offlinePaidKeys = planKeys.filter(k => !onlineOrderKeys.has(k));
+                            }
+                        }
 
                         offlineFoodPayments.push({
                             _id: player._id,
@@ -453,6 +505,16 @@ exports.getAllPayments = async (req, res) => {
                             mealFullAmount: fullAmount,
                             mealPaidAmount: offlinePaidAmt,
                             mealDaysCount: (priced.mealPlan || []).length,
+                            paidMealKeys: offlinePaidKeys,
+                            allPaidMealKeys: effPaidKeys,
+                            issuedTokens: issuedList,
+                            mealPlan: (priced.mealPlan || []).map(d => ({
+                                date: d.date,
+                                breakfast: d.breakfast !== false,
+                                lunch: d.lunch !== false,
+                                dinner: d.dinner !== false,
+                                amount: Number(d.amount || 0)
+                            })),
                             mealPaymentMode: 'Offline',
                             mealPaymentStatus: statusLabel,
                             mealPaidAt: staleFalsePositive ? null : (player.mealPaidAt || null),

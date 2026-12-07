@@ -1208,7 +1208,7 @@ exports.getStats = async (req, res) => {
         ]);
 
         const registrations = await Registration.find({ 'players.foodWilling': 'Yes' })
-            .select('createdAt universityName players')
+            .select('createdAt updatedAt universityName players')
             .lean()
             .catch(() => []);
 
@@ -1233,6 +1233,11 @@ exports.getStats = async (req, res) => {
 
         const playerPaymentLookup = new Map();
         for (const reg of (Array.isArray(registrations) ? registrations : [])) {
+            const teamArrivals = (reg.players || []).map(p => p.arrivalDate).filter(Boolean).sort();
+            const teamDepartures = (reg.players || []).map(p => p.departureDate).filter(Boolean).sort();
+            const fallbackArrival = teamArrivals[0] || '';
+            const fallbackDeparture = teamDepartures[teamDepartures.length - 1] || '';
+
             const candidateOrders = [
                 ...(paidOrdersByRegId.get(String(reg._id)) || []),
                 ...(paidOrdersByUni.get(String(reg.universityName || '').trim().toLowerCase()) || [])
@@ -1295,11 +1300,20 @@ exports.getStats = async (req, res) => {
                     }
                 }
 
+                const effArrival = player.arrivalDate || fallbackArrival;
+                const effDeparture = player.departureDate || fallbackDeparture;
+                const pricedPlayerPlan = calculateMealPlanPricing(
+                    player.mealPlan,
+                    'Yes',
+                    effArrival,
+                    effDeparture
+                );
                 const paidKeysAmt = sumMealKeysAmount(Array.from(effPaidKeys));
+                const fullPlayerAmount = Number(player.mealTotalAmount) || pricedPlayerPlan.totalAmount || paidKeysAmt || 0;
                 let offlinePaidCap = 0;
                 if (effMode !== 'online') {
                     const rawPaid = effStatus === 'paid'
-                        ? Math.max(Number(player.mealPaidAmount || 0), Number(player.mealTotalAmount || 0), paidKeysAmt)
+                        ? Math.max(Number(player.mealPaidAmount || 0), fullPlayerAmount, paidKeysAmt)
                         : Math.max(Number(player.mealPaidAmount || 0), paidKeysAmt);
                     offlinePaidCap = Math.max(0, rawPaid - onlineOrderAmountCap);
                 }
@@ -1307,6 +1321,8 @@ exports.getStats = async (req, res) => {
                 playerPaymentLookup.set(refStr, {
                     player,
                     regCreatedAt: reg.createdAt,
+                    regUpdatedAt: reg.updatedAt,
+                    pricedPlanDays: Array.isArray(pricedPlayerPlan.mealPlan) ? pricedPlayerPlan.mealPlan : [],
                     effMode,
                     effStatus,
                     effPaidKeys,
@@ -1512,20 +1528,98 @@ exports.getStats = async (req, res) => {
             }
         }
 
+        // Shared helper to distribute unattributed amounts across Breakfast (50) / Lunch (100) / Dinner (100)
+        const distributeUnattributedToDateBucket = (istDate, amount, channel) => {
+            if (!istDate || amount <= 0 || !matchesDateFilter(istDate)) return;
+            const dObj = ensureDateBucket(istDate);
+            dObj[channel] = (dObj[channel] || 0) + amount;
+            if (channel === 'onlineAmount') overallOnlineAmount += amount;
+            else overallOfflineAmount += amount;
+
+            const fullDays = Math.floor(amount / 250);
+            let rem = amount - fullDays * 250;
+            let addB = fullDays * 50;
+            let addL = fullDays * 100;
+            let addD = fullDays * 100;
+
+            if (rem >= 100) {
+                addL += 100;
+                rem -= 100;
+            }
+            if (rem >= 100) {
+                addD += 100;
+                rem -= 100;
+            }
+            if (rem >= 50) {
+                addB += 50;
+                rem -= 50;
+            }
+            if (rem > 0) {
+                addL += rem;
+            }
+
+            dObj.breakfast[channel] += addB;
+            dObj.lunch[channel] += addL;
+            dObj.dinner[channel] += addD;
+            if (statsByMeal.Breakfast) statsByMeal.Breakfast[channel] += addB;
+            if (statsByMeal.Lunch) statsByMeal.Lunch[channel] += addL;
+            if (statsByMeal.Dinner) statsByMeal.Dinner[channel] += addD;
+        };
+
         // Credit paid meals for players whose FoodTokens have not been issued yet
         for (const info of playerPaymentLookup.values()) {
             const hasRemainingOnline = info.onlineOrderAmountCap - info.usedOnlineAmt > 0;
             const hasRemainingOffline = info.effMode !== 'online' && (info.offlinePaidCap - info.usedOfflineAmt > 0);
             if (!hasRemainingOnline && !hasRemainingOffline) continue;
 
-            const priced = calculateMealPlanPricing(
-                info.player.mealPlan,
-                'Yes',
-                info.player.arrivalDate,
-                info.player.departureDate
-            );
-            const planDays = Array.isArray(priced.mealPlan) ? priced.mealPlan : [];
+            // First credit any un-issued paidMealKeys (including extra/out-of-range dates like checkout extensions)
+            const sortedEffKeys = Array.from(info.effPaidKeys || []).sort();
+            for (const couponKey of sortedEffKeys) {
+                if (info.creditedCouponKeys.has(couponKey)) continue;
+                const sepIdx = String(couponKey).lastIndexOf('_');
+                if (sepIdx <= 0) continue;
+                const d = couponKey.slice(0, sepIdx);
+                const mealType = couponKey.slice(sepIdx + 1);
+                const mealKey = mealType.toLowerCase();
+                const unitPrice = MEAL_PRICES[mealKey] || 0;
+                if (!d || unitPrice <= 0 || !matchesDateFilter(d)) continue;
 
+                const isOnlineCoupon = info.onlineOrderKeys.has(couponKey) ||
+                    (info.hasLegacyFullOnlineOrder && isPlayerCouponPaid(info.player, info.regCreatedAt, d, mealType));
+
+                let channel = null;
+                let creditAmount = 0;
+                const remainingOnline = Math.max(0, info.onlineOrderAmountCap - info.usedOnlineAmt);
+                if (isOnlineCoupon && remainingOnline > 0) {
+                    channel = 'onlineAmount';
+                    creditAmount = Math.min(unitPrice, remainingOnline);
+                    info.usedOnlineAmt += creditAmount;
+                    overallOnlineAmount += creditAmount;
+                    recordOrderAttribution(info, creditAmount);
+                } else if (info.effMode !== 'online') {
+                    const remainingOffline = Math.max(0, info.offlinePaidCap - info.usedOfflineAmt);
+                    if (remainingOffline > 0) {
+                        channel = 'offlineAmount';
+                        creditAmount = Math.min(unitPrice, remainingOffline);
+                        info.usedOfflineAmt += creditAmount;
+                        overallOfflineAmount += creditAmount;
+                    }
+                }
+
+                if (channel && creditAmount > 0) {
+                    info.creditedCouponKeys.add(couponKey);
+                    const dObj = ensureDateBucket(d);
+                    dObj[channel] = (dObj[channel] || 0) + creditAmount;
+                    if (dObj[mealKey]) {
+                        dObj[mealKey][channel] = (dObj[mealKey][channel] || 0) + creditAmount;
+                    }
+                    if (statsByMeal[mealType]) {
+                        statsByMeal[mealType][channel] = (statsByMeal[mealType][channel] || 0) + creditAmount;
+                    }
+                }
+            }
+
+            const planDays = info.pricedPlanDays || [];
             for (const day of planDays) {
                 const d = day?.date;
                 if (!matchesDateFilter(d)) continue;
@@ -1575,6 +1669,21 @@ exports.getStats = async (req, res) => {
                     }
                 }
             }
+
+            // Reconcile any remaining unattributed offlinePaidCap (e.g. partial offline without paidMealKeys or missing mealPlan)
+            const remOfflineAfterLoops = info.effMode !== 'online'
+                ? Math.max(0, info.offlinePaidCap - info.usedOfflineAmt)
+                : 0;
+            if (remOfflineAfterLoops > 0) {
+                const refDate = info.player.mealPaidAt || info.regUpdatedAt || info.regCreatedAt || new Date();
+                const istDate = new Date(new Date(refDate).getTime() + 5.5 * 60 * 60 * 1000)
+                    .toISOString()
+                    .slice(0, 10);
+                if (matchesDateFilter(istDate)) {
+                    info.usedOfflineAmt += remOfflineAfterLoops;
+                    distributeUnattributedToDateBucket(istDate, remOfflineAfterLoops, 'offlineAmount');
+                }
+            }
         }
 
         // Reconcile any remaining PAID Razorpay order amounts not yet linked to a Registration mealPlan
@@ -1614,41 +1723,7 @@ exports.getStats = async (req, res) => {
             const istDate = new Date(new Date(refDate).getTime() + 5.5 * 60 * 60 * 1000)
                 .toISOString()
                 .slice(0, 10);
-            if (!matchesDateFilter(istDate)) continue;
-
-            const dObj = ensureDateBucket(istDate);
-            dObj.onlineAmount = (dObj.onlineAmount || 0) + unattributed;
-            overallOnlineAmount += unattributed;
-
-            // Distribute across Breakfast (50) / Lunch (100) / Dinner (100) so column totals match Total Online
-            const fullDays = Math.floor(unattributed / 250);
-            let rem = unattributed - fullDays * 250;
-            let addB = fullDays * 50;
-            let addL = fullDays * 100;
-            let addD = fullDays * 100;
-
-            if (rem >= 100) {
-                addL += 100;
-                rem -= 100;
-            }
-            if (rem >= 100) {
-                addD += 100;
-                rem -= 100;
-            }
-            if (rem >= 50) {
-                addB += 50;
-                rem -= 50;
-            }
-            if (rem > 0) {
-                addL += rem;
-            }
-
-            dObj.breakfast.onlineAmount += addB;
-            dObj.lunch.onlineAmount += addL;
-            dObj.dinner.onlineAmount += addD;
-            if (statsByMeal.Breakfast) statsByMeal.Breakfast.onlineAmount += addB;
-            if (statsByMeal.Lunch) statsByMeal.Lunch.onlineAmount += addL;
-            if (statsByMeal.Dinner) statsByMeal.Dinner.onlineAmount += addD;
+            distributeUnattributedToDateBucket(istDate, unattributed, 'onlineAmount');
         }
 
         const byDate = Object.values(byDateMap).sort((a, b) => a.date.localeCompare(b.date));
