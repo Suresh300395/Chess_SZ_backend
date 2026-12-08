@@ -78,4 +78,16 @@ router.get('/missing-departure', foodTokenController.getMissingDeparturePlayers)
 // 10. Update departure date and time for a player
 router.put('/update-departure', foodTokenController.updatePlayerDeparture);
 
+// 11. Meals Config (Multiple Event Date Range & Boundary Meals)
+router.get('/meals-config', foodTokenController.getMealsConfig);
+router.post('/meals-config', foodTokenController.createMealsConfig);
+router.put('/meals-config/:id', foodTokenController.updateMealsConfig);
+router.delete('/meals-config/:id', foodTokenController.deleteMealsConfig);
+
+// 12. Event Meal Coupons (Meals Coupons page for assigned admins)
+router.get('/event-coupons', foodTokenController.getEventMealCoupons);
+router.post('/event-coupons/issue', issueLimiter, foodTokenController.issueEventMealCoupons);
+router.post('/event-coupons/:id/reprint', foodTokenController.reprintEventMealCoupon);
+router.post('/event-coupons/:id/cancel', foodTokenController.cancelEventMealCoupon);
+
 module.exports = router;

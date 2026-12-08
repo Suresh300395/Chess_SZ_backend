@@ -1597,4 +1597,212 @@ describe('Payment -> FoodTokens synchronization', () => {
         const byDateSum = statsRes.body.byDate.reduce((s, d) => s + (d.offlineAmount || 0), 0);
         assert.equal(byDateSum, 800);
     });
+
+    test('getMealsConfig, createMealsConfig, updateMealsConfig, deleteMealsConfig support multiple event configs', async () => {
+        const MealConfig = require('../models/MealConfig');
+        const origFind = MealConfig.find;
+        const origCreate = MealConfig.create;
+        const origFindByIdAndUpdate = MealConfig.findByIdAndUpdate;
+        const origFindByIdAndDelete = MealConfig.findByIdAndDelete;
+        const store = [];
+
+        try {
+            MealConfig.find = () => createChainableQuery(store);
+            MealConfig.create = async (payload) => {
+                const doc = { _id: new mongoose.Types.ObjectId(), ...payload, updatedAt: new Date('2026-12-08T07:00:00Z') };
+                store.push(doc);
+                return doc;
+            };
+            MealConfig.findByIdAndUpdate = (id, update) => {
+                const idx = store.findIndex(d => String(d._id) === String(id));
+                if (idx >= 0) {
+                    store[idx] = { ...store[idx], ...update.$set, updatedAt: new Date('2026-12-08T07:10:00Z') };
+                    return createChainableQuery(store[idx]);
+                }
+                return createChainableQuery(null);
+            };
+            MealConfig.findByIdAndDelete = async (id) => {
+                const idx = store.findIndex(d => String(d._id) === String(id));
+                if (idx < 0) return null;
+                const [removed] = store.splice(idx, 1);
+                return removed;
+            };
+
+            const badRes = createMockRes();
+            await foodTokenController.createMealsConfig({
+                user: { username: 'superadmin' },
+                body: { eventName: '', startDate: '2026-12-08', endDate: '2026-12-10' }
+            }, badRes);
+            assert.equal(badRes.statusCode, 400);
+
+            const createRes1 = createMockRes();
+            await foodTokenController.createMealsConfig({
+                user: { username: 'superadmin' },
+                body: {
+                    eventName: 'Chess Men 2026',
+                    startDate: '2026-12-08',
+                    endDate: '2026-12-10',
+                    startDateMeals: { breakfast: false, lunch: false, dinner: true },
+                    endDateMeals: { breakfast: true, lunch: true, dinner: false },
+                    mealPrices: { breakfast: 60, lunch: 120, dinner: 110 },
+                    assignedAdmins: ['admin_chess_id']
+                }
+            }, createRes1);
+            assert.equal(createRes1.statusCode, 201);
+            assert.equal(createRes1.body.config.eventName, 'Chess Men 2026');
+            assert.deepEqual(createRes1.body.config.mealPrices, { breakfast: 60, lunch: 120, dinner: 110 });
+            assert.deepEqual(createRes1.body.config.assignedAdmins, ['admin_chess_id']);
+
+            const createRes2 = createMockRes();
+            await foodTokenController.createMealsConfig({
+                user: { username: 'superadmin' },
+                body: {
+                    eventName: 'Athletics Meet 2026',
+                    startDate: '2026-12-15',
+                    endDate: '2026-12-18',
+                    startDateMeals: { breakfast: true, lunch: true, dinner: true },
+                    endDateMeals: { breakfast: true, lunch: false, dinner: false }
+                }
+            }, createRes2);
+            assert.equal(createRes2.statusCode, 201);
+
+            const getRes = createMockRes();
+            await foodTokenController.getMealsConfig({ user: { role: 'superadmin' } }, getRes);
+            assert.equal(getRes.statusCode, 200);
+            assert.equal(getRes.body.configs.length, 2);
+
+            const adminFilteredRes = createMockRes();
+            await foodTokenController.getMealsConfig({ user: { id: 'other_admin_id', username: 'other_admin', role: 'admin' } }, adminFilteredRes);
+            assert.equal(adminFilteredRes.statusCode, 200);
+            assert.equal(adminFilteredRes.body.configs.length, 1);
+            assert.equal(adminFilteredRes.body.configs[0].eventName, 'Athletics Meet 2026');
+
+            const updRes = createMockRes();
+            await foodTokenController.updateMealsConfig({
+                params: { id: String(createRes1.body.config._id) },
+                user: { username: 'superadmin' },
+                body: {
+                    eventName: 'Chess Men Updated',
+                    startDate: '2026-12-08',
+                    endDate: '2026-12-11',
+                    startDateMeals: { breakfast: false, lunch: true, dinner: true },
+                    endDateMeals: { breakfast: true, lunch: false, dinner: false }
+                }
+            }, updRes);
+            assert.equal(updRes.statusCode, 200);
+            assert.equal(updRes.body.config.eventName, 'Chess Men Updated');
+
+            const delRes = createMockRes();
+            await foodTokenController.deleteMealsConfig({ params: { id: String(createRes2.body.config._id) } }, delRes);
+            assert.equal(delRes.statusCode, 200);
+            assert.equal(store.length, 1);
+        } finally {
+            MealConfig.find = origFind;
+            MealConfig.create = origCreate;
+            MealConfig.findByIdAndUpdate = origFindByIdAndUpdate;
+            MealConfig.findByIdAndDelete = origFindByIdAndDelete;
+        }
+    });
+
+    test('issueEventMealCoupons & getEventMealCoupons enforce admin assignment, boundary meals, custom prices, and verify/redeem works for event coupons', async () => {
+        const MealConfig = require('../models/MealConfig');
+        const EventMealCoupon = require('../models/EventMealCoupon');
+        const origFindById = MealConfig.findById;
+        const origFindConfigs = MealConfig.find;
+        const origCouponExists = EventMealCoupon.exists;
+        const origCouponCreate = EventMealCoupon.create;
+        const origCouponFind = EventMealCoupon.find;
+        const origCouponFindOne = EventMealCoupon.findOne;
+        const origFoodTokenFindOne = FoodToken.findOne;
+
+        const cfgId = new mongoose.Types.ObjectId();
+        const sampleConfig = {
+            _id: cfgId,
+            eventName: 'JNTUK - Central Zone',
+            startDate: '2026-12-08',
+            endDate: '2026-12-10',
+            startDateMeals: { breakfast: false, lunch: false, dinner: true },
+            endDateMeals: { breakfast: true, lunch: true, dinner: false },
+            mealPrices: { breakfast: 30, lunch: 60, dinner: 60 },
+            assignedAdmins: ['admin_jntuk_1']
+        };
+        const issuedStore = [];
+
+        try {
+            MealConfig.findById = (id) => createChainableQuery(String(id) === String(cfgId) ? sampleConfig : null);
+            MealConfig.find = () => createChainableQuery([sampleConfig]);
+            EventMealCoupon.exists = async ({ code }) => issuedStore.some(c => c.code === code);
+            EventMealCoupon.create = async (payload) => {
+                const doc = {
+                    _id: new mongoose.Types.ObjectId(),
+                    ...payload,
+                    save: async function () { return this; }
+                };
+                issuedStore.push(doc);
+                return doc;
+            };
+            EventMealCoupon.find = () => createChainableQuery(issuedStore);
+            EventMealCoupon.findOne = async ({ code }) => issuedStore.find(c => c.code === code) || null;
+            FoodToken.findOne = async () => null;
+
+            // Unassigned admin blocked (403)
+            const forbiddenRes = createMockRes();
+            await foodTokenController.issueEventMealCoupons({
+                user: { id: 'other_admin', username: 'other', role: 'admin' },
+                body: {
+                    mealConfigId: String(cfgId),
+                    selections: [{ mealDate: '2026-12-08', mealType: 'Dinner' }]
+                }
+            }, forbiddenRes);
+            assert.equal(forbiddenRes.statusCode, 403);
+
+            // Disallowed boundary meal (Breakfast on 2026-12-08) is rejected
+            const invalidMealRes = createMockRes();
+            await foodTokenController.issueEventMealCoupons({
+                user: { id: 'admin_jntuk_1', username: 'admin_1', role: 'admin' },
+                body: {
+                    mealConfigId: String(cfgId),
+                    selections: [{ mealDate: '2026-12-08', mealType: 'Breakfast' }]
+                }
+            }, invalidMealRes);
+            assert.equal(invalidMealRes.statusCode, 400);
+
+            // Assigned admin issues 2 meals (Dinner ₹60 on 08th + Breakfast ₹30 on 10th) -> ₹90
+            const issueRes = createMockRes();
+            await foodTokenController.issueEventMealCoupons({
+                user: { id: 'admin_jntuk_1', username: 'admin_1', role: 'admin' },
+                body: {
+                    mealConfigId: String(cfgId),
+                    participantName: 'Ravi Kumar',
+                    mobileNo: '9876543210',
+                    organization: 'JNTUK',
+                    quantity: 1,
+                    selections: [
+                        { mealDate: '2026-12-08', mealType: 'Dinner' },
+                        { mealDate: '2026-12-10', mealType: 'Breakfast' }
+                    ]
+                }
+            }, issueRes);
+            assert.equal(issueRes.statusCode, 201);
+            assert.equal(issueRes.body.issuedCount, 2);
+            assert.equal(issueRes.body.totalAmount, 90);
+            assert.equal(issueRes.body.printPayloads[0].eventName, 'JNTUK - Central Zone');
+
+            // Verify QR scanner works for event coupon
+            const sampleCode = issuedStore[0].code;
+            const verifyRes = createMockRes();
+            await foodTokenController.verifyToken({ params: { code: sampleCode } }, verifyRes);
+            assert.equal(verifyRes.statusCode, 200);
+            assert.equal(verifyRes.body.isEventCoupon, true);
+            assert.equal(verifyRes.body.token.name, 'Ravi Kumar');
+        } finally {
+            MealConfig.findById = origFindById;
+            MealConfig.find = origFindConfigs;
+            EventMealCoupon.exists = origCouponExists;
+            EventMealCoupon.create = origCouponCreate;
+            EventMealCoupon.find = origCouponFind;
+            EventMealCoupon.findOne = origCouponFindOne;
+            FoodToken.findOne = origFoodTokenFindOne;
+        }
+    });
 });

@@ -1,5 +1,7 @@
 const mongoose = require('mongoose');
 const { FoodToken, generateSecureCode } = require('../models/FoodToken');
+const MealConfig = require('../models/MealConfig');
+const EventMealCoupon = require('../models/EventMealCoupon');
 const Registration = require('../models/Registration');
 const Payment = require('../models/Payment');
 const {
@@ -1761,7 +1763,34 @@ exports.verifyToken = async (req, res) => {
         }
 
         const code = rawCode.trim().toUpperCase();
-        const token = await FoodToken.findOne({ code });
+        let token = await FoodToken.findOne({ code });
+        let isEventCoupon = false;
+
+        if (!token) {
+            const evCoupon = await EventMealCoupon.findOne({ code });
+            if (evCoupon) {
+                isEventCoupon = true;
+                token = {
+                    _id: evCoupon._id,
+                    code: evCoupon.code,
+                    personType: 'EVENT_COUPON',
+                    name: evCoupon.participantName,
+                    identifier: evCoupon.mobileNo || evCoupon.organization || evCoupon.eventName,
+                    teamOrSport: evCoupon.organization || evCoupon.eventName,
+                    eventName: evCoupon.eventName,
+                    mealType: evCoupon.mealType,
+                    mealDate: evCoupon.mealDate,
+                    status: evCoupon.status,
+                    price: evCoupon.price,
+                    issuedBy: evCoupon.issuedBy,
+                    issuedAt: evCoupon.issuedAt,
+                    redeemedBy: evCoupon.redeemedBy,
+                    redeemedAt: evCoupon.redeemedAt,
+                    cancelledBy: evCoupon.cancelledBy,
+                    cancelReason: evCoupon.cancelReason
+                };
+            }
+        }
 
         if (!token) {
             return res.status(404).json({
@@ -1777,6 +1806,7 @@ exports.verifyToken = async (req, res) => {
                 success: false,
                 isExpired: true,
                 token,
+                isEventCoupon,
                 status: 'EXPIRED',
                 message: `INVALID: Coupon has EXPIRED! Cutoff time passed for ${token.mealType} on ${token.mealDate}.`,
                 isValidForRedemption: false,
@@ -1788,6 +1818,7 @@ exports.verifyToken = async (req, res) => {
         return res.status(200).json({
             success: true,
             token,
+            isEventCoupon,
             status: token.status,
             isValidForRedemption: token.status === 'ISSUED',
             isRedeemed: token.status === 'REDEEMED',
@@ -1814,7 +1845,13 @@ exports.redeemToken = async (req, res) => {
             ? { $or: [{ _id: rawCode.trim() }, { code: rawCode.trim().toUpperCase() }] }
             : { code: rawCode.trim().toUpperCase() };
 
-        const token = await FoodToken.findOne(searchCriteria);
+        let token = await FoodToken.findOne(searchCriteria);
+        let isEventCoupon = false;
+
+        if (!token) {
+            token = await EventMealCoupon.findOne(searchCriteria);
+            if (token) isEventCoupon = true;
+        }
 
         if (!token) {
             return res.status(404).json({
@@ -1822,6 +1859,8 @@ exports.redeemToken = async (req, res) => {
                 message: `Token "${rawCode.trim().toUpperCase()}" not found.`
             });
         }
+
+        const displayName = isEventCoupon ? token.participantName : token.name;
 
         if (token.status === 'CANCELLED') {
             return res.status(400).json({
@@ -1855,19 +1894,21 @@ exports.redeemToken = async (req, res) => {
         token.status = 'REDEEMED';
         token.redeemedAt = new Date();
         token.redeemedBy = redeemer;
-        token.auditLog.push({
-            action: 'REDEEM',
-            performedBy: redeemer,
-            timestamp: new Date(),
-            details: `Meal served (${token.mealType}) on ${token.mealDate} via QR Scanner`
-        });
+        if (!isEventCoupon && Array.isArray(token.auditLog)) {
+            token.auditLog.push({
+                action: 'REDEEM',
+                performedBy: redeemer,
+                timestamp: new Date(),
+                details: `Meal served (${token.mealType}) on ${token.mealDate} via QR Scanner`
+            });
+        }
 
         await token.save();
         emitSocketUpdate();
 
         return res.status(200).json({
             success: true,
-            message: `Food served successfully for ${token.name} (${token.mealType})!`,
+            message: `Food served successfully for ${displayName} (${token.mealType})!`,
             token
         });
     } catch (error) {
@@ -2394,5 +2435,496 @@ exports.generatePlayerOptedTokens = async (req, res) => {
     } catch (error) {
         console.error('Error in generatePlayerOptedTokens:', error);
         res.status(500).json({ message: 'Failed to generate player tokens', error: error.message });
+    }
+};
+
+const normalizeDayMealToggles = (raw = {}) => ({
+    breakfast: raw?.breakfast !== false,
+    lunch: raw?.lunch !== false,
+    dinner: raw?.dinner !== false
+});
+
+const parsePriceValue = (val, fallback) => {
+    if (val === undefined || val === null || val === '') return fallback;
+    const num = Number(val);
+    return Number.isFinite(num) && num >= 0 ? num : null;
+};
+
+const normalizeMealPrices = (raw = {}) => ({
+    breakfast: parsePriceValue(raw?.breakfast, 50) ?? 50,
+    lunch: parsePriceValue(raw?.lunch, 100) ?? 100,
+    dinner: parsePriceValue(raw?.dinner, 100) ?? 100
+});
+
+const normalizeAssignedAdmins = (raw = []) => {
+    if (!Array.isArray(raw)) return [];
+    return Array.from(new Set(raw.map(v => String(v || '').trim()).filter(Boolean)));
+};
+
+const formatMealConfigDoc = (doc) => ({
+    _id: doc._id,
+    eventName: doc.eventName || '',
+    startDate: doc.startDate || '',
+    endDate: doc.endDate || '',
+    startDateMeals: normalizeDayMealToggles(doc.startDateMeals),
+    endDateMeals: normalizeDayMealToggles(doc.endDateMeals),
+    mealPrices: normalizeMealPrices(doc.mealPrices),
+    assignedAdmins: normalizeAssignedAdmins(doc.assignedAdmins),
+    updatedBy: doc.updatedBy || 'Admin',
+    updatedAt: doc.updatedAt || null,
+    createdAt: doc.createdAt || null
+});
+
+const validateMealConfigPayload = (body = {}) => {
+    const cleanEvent = String(body.eventName || '').trim();
+    const cleanStart = String(body.startDate || '').trim();
+    const cleanEnd = String(body.endDate || '').trim();
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+
+    if (!cleanEvent) {
+        return { error: 'Event Name is required.' };
+    }
+    if (!cleanStart || !datePattern.test(cleanStart)) {
+        return { error: 'Valid Starting Date (YYYY-MM-DD) is required.' };
+    }
+    if (!cleanEnd || !datePattern.test(cleanEnd)) {
+        return { error: 'Valid Ending Date (YYYY-MM-DD) is required.' };
+    }
+    if (cleanEnd < cleanStart) {
+        return { error: 'Ending Date cannot be before Starting Date.' };
+    }
+
+    const rawPrices = body.mealPrices || {};
+    const bPrice = parsePriceValue(rawPrices.breakfast, 50);
+    const lPrice = parsePriceValue(rawPrices.lunch, 100);
+    const dPrice = parsePriceValue(rawPrices.dinner, 100);
+    if (bPrice === null || lPrice === null || dPrice === null) {
+        return { error: 'Meal prices must be valid non-negative numbers.' };
+    }
+
+    const cleanStartMeals = normalizeDayMealToggles(body.startDateMeals);
+    const cleanEndMeals = cleanStart === cleanEnd
+        ? cleanStartMeals
+        : normalizeDayMealToggles(body.endDateMeals);
+    const cleanAssignedAdmins = normalizeAssignedAdmins(body.assignedAdmins);
+
+    return {
+        data: {
+            eventName: cleanEvent,
+            startDate: cleanStart,
+            endDate: cleanEnd,
+            startDateMeals: cleanStartMeals,
+            endDateMeals: cleanEndMeals,
+            mealPrices: { breakfast: bPrice, lunch: lPrice, dinner: dPrice },
+            assignedAdmins: cleanAssignedAdmins
+        }
+    };
+};
+
+const canAdminAccessMealConfig = (cfg, user) => {
+    const role = String(user?.role || '').trim().toLowerCase();
+    if (role !== 'admin') return true;
+    const assigned = normalizeAssignedAdmins(cfg?.assignedAdmins);
+    if (assigned.length === 0) return true;
+    const userIdStr = String(user?.id || user?._id || '').trim();
+    const usernameStr = String(user?.username || '').trim();
+    return Boolean((userIdStr && assigned.includes(userIdStr)) || (usernameStr && assigned.includes(usernameStr)));
+};
+
+const isMealAllowedInConfig = (cfg, mealDate, mealType) => {
+    if (!cfg || !mealDate || !mealType || !MEAL_TYPES.includes(mealType)) return false;
+    if (mealDate < cfg.startDate || mealDate > cfg.endDate) return false;
+    const key = mealType.toLowerCase();
+    if (mealDate === cfg.startDate && cfg.startDateMeals?.[key] === false) return false;
+    if (mealDate === cfg.endDate && cfg.endDateMeals?.[key] === false) return false;
+    return true;
+};
+
+const buildEventCouponPrintPayload = (doc) => ({
+    code: doc.code,
+    name: doc.participantName,
+    identifier: doc.mobileNo || doc.organization || doc.eventName,
+    teamOrSport: doc.organization || doc.eventName,
+    block: '',
+    room: '',
+    mealType: doc.mealType,
+    mealDate: doc.mealDate,
+    eventName: doc.eventName,
+    issuedAt: doc.issuedAt
+});
+
+/**
+ * 17. List Event Meal Coupons (filtered by admin's assigned MealConfigs)
+ * GET /api/food-tokens/event-coupons
+ */
+exports.getEventMealCoupons = async (req, res) => {
+    try {
+        const { mealConfigId, mealDate, mealType, status, search } = req.query || {};
+        const allConfigs = await MealConfig.find({}).lean();
+        const visibleConfigs = (Array.isArray(allConfigs) ? allConfigs : [])
+            .filter(cfg => canAdminAccessMealConfig(cfg, req.user));
+        const visibleConfigIds = visibleConfigs.map(c => c._id);
+
+        if (visibleConfigIds.length === 0) {
+            return res.status(200).json({
+                coupons: [],
+                stats: { totalIssued: 0, totalRedeemed: 0, totalCancelled: 0, totalAmount: 0 }
+            });
+        }
+
+        const filter = {};
+        if (mealConfigId && mongoose.Types.ObjectId.isValid(mealConfigId)) {
+            const allowed = visibleConfigIds.some(id => String(id) === String(mealConfigId));
+            if (!allowed) {
+                return res.status(403).json({ message: 'You do not have access to this event meal config.' });
+            }
+            filter.mealConfigId = mealConfigId;
+        } else {
+            filter.mealConfigId = { $in: visibleConfigIds };
+        }
+
+        if (mealDate) filter.mealDate = String(mealDate).trim();
+        if (mealType && MEAL_TYPES.includes(mealType)) filter.mealType = mealType;
+        if (status && ['ISSUED', 'REDEEMED', 'CANCELLED'].includes(status)) filter.status = status;
+
+        if (search && String(search).trim()) {
+            const regex = new RegExp(String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+            filter.$or = [
+                { code: regex },
+                { participantName: regex },
+                { mobileNo: regex },
+                { organization: regex },
+                { eventName: regex }
+            ];
+        }
+
+        const coupons = await EventMealCoupon.find(filter)
+            .sort({ createdAt: -1 })
+            .limit(500)
+            .lean();
+
+        let totalIssued = 0;
+        let totalRedeemed = 0;
+        let totalCancelled = 0;
+        let totalAmount = 0;
+        for (const c of (Array.isArray(coupons) ? coupons : [])) {
+            if (c.status === 'CANCELLED') {
+                totalCancelled++;
+            } else {
+                totalAmount += Number(c.price || 0);
+                if (c.status === 'REDEEMED') totalRedeemed++;
+                else totalIssued++;
+            }
+        }
+
+        return res.status(200).json({
+            coupons: Array.isArray(coupons) ? coupons : [],
+            stats: {
+                totalIssued,
+                totalRedeemed,
+                totalCancelled,
+                totalActive: totalIssued + totalRedeemed,
+                totalAmount
+            }
+        });
+    } catch (error) {
+        console.error('Error in getEventMealCoupons:', error);
+        return res.status(500).json({ message: 'Failed to load event meal coupons', error: error.message });
+    }
+};
+
+/**
+ * 18. Issue Event Meal Coupons for an assigned MealConfig
+ * POST /api/food-tokens/event-coupons/issue
+ */
+exports.issueEventMealCoupons = async (req, res) => {
+    try {
+        const {
+            mealConfigId,
+            participantName = '',
+            mobileNo = '',
+            organization = '',
+            selections = [],
+            quantity = 1
+        } = req.body || {};
+
+        if (!mealConfigId || !mongoose.Types.ObjectId.isValid(mealConfigId)) {
+            return res.status(400).json({ message: 'Valid mealConfigId is required.' });
+        }
+
+        const cfg = await MealConfig.findById(mealConfigId).lean();
+        if (!cfg) {
+            return res.status(404).json({ message: 'Selected Meal Config not found.' });
+        }
+        if (!canAdminAccessMealConfig(cfg, req.user)) {
+            return res.status(403).json({ message: 'You are not assigned to this Meal Config.' });
+        }
+
+        const cleanName = String(participantName || '').trim() || 'Guest Participant';
+        const cleanMobile = String(mobileNo || '').trim();
+        const cleanOrg = String(organization || '').trim();
+        const qty = Math.max(1, Math.min(50, Math.floor(Number(quantity) || 1)));
+
+        const validSelections = (Array.isArray(selections) ? selections : [])
+            .filter(s => s && s.mealDate && s.mealType && isMealAllowedInConfig(cfg, String(s.mealDate).trim(), s.mealType));
+
+        if (validSelections.length === 0) {
+            return res.status(400).json({
+                message: 'Please select at least one valid date and meal enabled in this Meal Config.'
+            });
+        }
+
+        // Deduplicate selections by mealDate + mealType
+        const uniqueSelMap = new Map();
+        for (const s of validSelections) {
+            const d = String(s.mealDate).trim();
+            const k = `${d}_${s.mealType}`;
+            if (!uniqueSelMap.has(k)) {
+                uniqueSelMap.set(k, { mealDate: d, mealType: s.mealType });
+            }
+        }
+        const uniqueSelections = Array.from(uniqueSelMap.values());
+
+        const prices = normalizeMealPrices(cfg.mealPrices);
+        const adminName = (req.user && (req.user.username || req.user.name)) || 'Admin';
+        const createdCoupons = [];
+
+        for (let q = 0; q < qty; q++) {
+            for (const sel of uniqueSelections) {
+                const mealKey = sel.mealType.toLowerCase();
+                const unitPrice = Number(prices[mealKey] ?? 0);
+
+                let code = generateSecureCode(10);
+                let exists = await EventMealCoupon.exists({ code });
+                let attempts = 0;
+                while (exists && attempts < 5) {
+                    code = generateSecureCode(10);
+                    exists = await EventMealCoupon.exists({ code });
+                    attempts++;
+                }
+
+                const doc = await EventMealCoupon.create({
+                    code,
+                    mealConfigId: cfg._id,
+                    eventName: cfg.eventName,
+                    participantName: qty > 1 ? `${cleanName} #${q + 1}` : cleanName,
+                    mobileNo: cleanMobile,
+                    organization: cleanOrg,
+                    mealDate: sel.mealDate,
+                    mealType: sel.mealType,
+                    price: unitPrice,
+                    status: 'ISSUED',
+                    issuedBy: adminName,
+                    issuedAt: new Date()
+                });
+                createdCoupons.push(doc);
+            }
+        }
+
+        const mealOrder = { Breakfast: 1, Lunch: 2, Dinner: 3 };
+        const printPayloads = createdCoupons
+            .map(buildEventCouponPrintPayload)
+            .sort((a, b) => (
+                (a.mealDate || '').localeCompare(b.mealDate || '') ||
+                (mealOrder[a.mealType] || 0) - (mealOrder[b.mealType] || 0)
+            ));
+
+        const totalAmount = createdCoupons.reduce((s, c) => s + Number(c.price || 0), 0);
+        emitSocketUpdate();
+
+        return res.status(201).json({
+            success: true,
+            message: `Issued ${createdCoupons.length} meal coupon(s) for ${cfg.eventName}!`,
+            issuedCount: createdCoupons.length,
+            totalAmount,
+            coupons: createdCoupons,
+            printPayloads
+        });
+    } catch (error) {
+        console.error('Error in issueEventMealCoupons:', error);
+        return res.status(500).json({ message: 'Failed to issue event meal coupons', error: error.message });
+    }
+};
+
+/**
+ * 19. Reprint an Event Meal Coupon
+ * POST /api/food-tokens/event-coupons/:id/reprint
+ */
+exports.reprintEventMealCoupon = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ message: 'Valid coupon ID is required.' });
+        }
+        const coupon = await EventMealCoupon.findById(id).lean();
+        if (!coupon) {
+            return res.status(404).json({ message: 'Coupon not found.' });
+        }
+        if (coupon.status === 'CANCELLED') {
+            return res.status(400).json({ message: 'Cannot reprint a cancelled coupon.' });
+        }
+        return res.status(200).json({
+            success: true,
+            printPayload: buildEventCouponPrintPayload(coupon)
+        });
+    } catch (error) {
+        console.error('Error in reprintEventMealCoupon:', error);
+        return res.status(500).json({ message: 'Failed to reprint coupon', error: error.message });
+    }
+};
+
+/**
+ * 20. Cancel an Event Meal Coupon
+ * POST /api/food-tokens/event-coupons/:id/cancel
+ */
+exports.cancelEventMealCoupon = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ message: 'Valid coupon ID is required.' });
+        }
+        const coupon = await EventMealCoupon.findById(id);
+        if (!coupon) {
+            return res.status(404).json({ message: 'Coupon not found.' });
+        }
+        if (coupon.status === 'REDEEMED') {
+            return res.status(400).json({ message: 'Cannot cancel an already redeemed coupon.' });
+        }
+        if (coupon.status === 'CANCELLED') {
+            return res.status(400).json({ message: 'Coupon is already cancelled.' });
+        }
+
+        const adminName = (req.user && (req.user.username || req.user.name)) || 'Admin';
+        coupon.status = 'CANCELLED';
+        coupon.cancelledBy = adminName;
+        coupon.cancelledAt = new Date();
+        coupon.cancelReason = String(req.body?.reason || 'Cancelled by admin').trim();
+        await coupon.save();
+        emitSocketUpdate();
+
+        return res.status(200).json({ success: true, message: 'Coupon cancelled successfully.', coupon });
+    } catch (error) {
+        console.error('Error in cancelEventMealCoupon:', error);
+        return res.status(500).json({ message: 'Failed to cancel coupon', error: error.message });
+    }
+};
+
+/**
+ * 13. Get All Meals Configs (filtered for admin role when assignedAdmins is specified)
+ * GET /api/food-tokens/meals-config
+ */
+exports.getMealsConfig = async (req, res) => {
+    try {
+        const docs = await MealConfig.find({}).sort({ updatedAt: -1, createdAt: -1 }).lean();
+        const role = String(req.user?.role || '').trim().toLowerCase();
+        const userIdStr = String(req.user?.id || req.user?._id || '').trim();
+        const usernameStr = String(req.user?.username || '').trim();
+
+        const formatted = (Array.isArray(docs) ? docs : []).map(formatMealConfigDoc);
+        const visible = role === 'admin'
+            ? formatted.filter(cfg => {
+                if (!Array.isArray(cfg.assignedAdmins) || cfg.assignedAdmins.length === 0) return true;
+                return (userIdStr && cfg.assignedAdmins.includes(userIdStr)) ||
+                    (usernameStr && cfg.assignedAdmins.includes(usernameStr));
+            })
+            : formatted;
+
+        return res.status(200).json({ configs: visible });
+    } catch (error) {
+        console.error('Error in getMealsConfig:', error);
+        return res.status(500).json({ message: 'Failed to fetch meals configs', error: error.message });
+    }
+};
+
+/**
+ * 14. Create Meals Config
+ * POST /api/food-tokens/meals-config
+ */
+exports.createMealsConfig = async (req, res) => {
+    try {
+        const { error, data } = validateMealConfigPayload(req.body);
+        if (error) {
+            return res.status(400).json({ message: error });
+        }
+
+        const adminName = (req.user && (req.user.username || req.user.name)) || 'Admin';
+        const created = await MealConfig.create({
+            ...data,
+            updatedBy: adminName
+        });
+
+        emitSocketUpdate();
+
+        return res.status(201).json({
+            message: 'Meal config created successfully!',
+            config: formatMealConfigDoc(created)
+        });
+    } catch (error) {
+        console.error('Error in createMealsConfig:', error);
+        return res.status(500).json({ message: 'Failed to create meal config', error: error.message });
+    }
+};
+
+/**
+ * 15. Update Meals Config
+ * PUT /api/food-tokens/meals-config/:id
+ */
+exports.updateMealsConfig = async (req, res) => {
+    try {
+        const id = req.params?.id || req.body?._id;
+        if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ message: 'Valid config ID is required.' });
+        }
+
+        const { error, data } = validateMealConfigPayload(req.body);
+        if (error) {
+            return res.status(400).json({ message: error });
+        }
+
+        const adminName = (req.user && (req.user.username || req.user.name)) || 'Admin';
+        const updated = await MealConfig.findByIdAndUpdate(
+            id,
+            { $set: { ...data, updatedBy: adminName } },
+            { returnDocument: 'after' }
+        ).lean();
+
+        if (!updated) {
+            return res.status(404).json({ message: 'Meal config not found.' });
+        }
+
+        emitSocketUpdate();
+
+        return res.status(200).json({
+            message: 'Meal config updated successfully!',
+            config: formatMealConfigDoc(updated)
+        });
+    } catch (error) {
+        console.error('Error in updateMealsConfig:', error);
+        return res.status(500).json({ message: 'Failed to update meal config', error: error.message });
+    }
+};
+
+/**
+ * 16. Delete Meals Config
+ * DELETE /api/food-tokens/meals-config/:id
+ */
+exports.deleteMealsConfig = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ message: 'Valid config ID is required.' });
+        }
+
+        const deleted = await MealConfig.findByIdAndDelete(id);
+        if (!deleted) {
+            return res.status(404).json({ message: 'Meal config not found.' });
+        }
+
+        emitSocketUpdate();
+
+        return res.status(200).json({ message: 'Meal config deleted successfully!' });
+    } catch (error) {
+        console.error('Error in deleteMealsConfig:', error);
+        return res.status(500).json({ message: 'Failed to delete meal config', error: error.message });
     }
 };
