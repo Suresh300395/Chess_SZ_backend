@@ -16,6 +16,7 @@ const liveBoardRoutes = require('./routes/liveBoard');
 const universityRoutes = require('./routes/universityMaster');
 const playerMappingRoutes = require('./routes/playerMapping');
 const paymentRoutes = require('./routes/payments');
+const mealsPaymentRoutes = require('./routes/mealsPayments');
 const { startPaymentSyncCron } = require('./jobs/paymentSyncCron');
 const helmet = require('helmet');
 
@@ -111,6 +112,7 @@ app.use('/api/live-board', liveBoardRoutes);
 app.use('/api/universities', universityRoutes);
 app.use('/api/player-mapping', playerMappingRoutes);
 app.use('/api/payments', paymentRoutes);
+app.use('/api/meals-payments', mealsPaymentRoutes);
 
 // Global error handler
 app.use((err, req, res, next) => {
