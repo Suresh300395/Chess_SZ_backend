@@ -16,6 +16,7 @@ router.use(verifyToken, requireAdmin);
 
 router.get('/status', mealsPaymentController.getPaidStatusByMobile);
 router.get('/list', mealsPaymentController.getMealsPaymentsList);
+router.get('/report', mealsPaymentController.getMealsReport);
 router.post('/create-order', mealsPaymentLimiter, mealsPaymentController.createMealsPaymentOrder);
 router.post('/verify', mealsPaymentLimiter, mealsPaymentController.verifyMealsPayment);
 router.post('/sync', mealsPaymentLimiter, mealsPaymentController.syncPendingMealsPayments);

@@ -797,3 +797,160 @@ exports.markCouponsPrinted = async (req, res) => {
         return res.status(500).json({ error: 'Failed to update coupon print status.' });
     }
 };
+
+/**
+ * GET /api/meals-payments/report
+ * Returns filtered student meals coupon records & summary for Meals Report page & Excel export.
+ */
+exports.getMealsReport = async (req, res) => {
+    try {
+        const {
+            mealConfigId = '',
+            mealDate = '',
+            fromDate = '',
+            toDate = '',
+            mealType = 'ALL',
+            search = ''
+        } = req.query || {};
+
+        const allConfigs = await MealConfig.find({}).lean();
+        const visibleConfigs = allConfigs.filter(cfg => canAdminAccessMealConfig(cfg, req.user));
+        const visibleIds = visibleConfigs.map(c => c._id);
+
+        if (visibleIds.length === 0) {
+            return res.status(200).json({
+                success: true,
+                records: [],
+                summary: {
+                    totalRecords: 0,
+                    totalAmount: 0,
+                    breakfastCount: 0,
+                    breakfastAmount: 0,
+                    lunchCount: 0,
+                    lunchAmount: 0,
+                    dinnerCount: 0,
+                    dinnerAmount: 0,
+                    issuedCount: 0,
+                    redeemedCount: 0
+                }
+            });
+        }
+
+        const filter = { status: { $ne: 'CANCELLED' } };
+        if (mealConfigId && mealConfigId !== 'ALL' && mongoose.Types.ObjectId.isValid(mealConfigId)) {
+            const allowed = visibleIds.some(id => String(id) === String(mealConfigId));
+            if (!allowed) {
+                return res.status(403).json({ error: 'You are not assigned to this Meal Config.' });
+            }
+            filter.mealConfigId = mealConfigId;
+        } else {
+            filter.mealConfigId = { $in: visibleIds };
+        }
+
+        if (mealDate) {
+            filter.mealDate = String(mealDate).trim();
+        } else if (fromDate || toDate) {
+            filter.mealDate = {};
+            if (fromDate) filter.mealDate.$gte = String(fromDate).trim();
+            if (toDate) filter.mealDate.$lte = String(toDate).trim();
+        }
+
+        if (mealType && mealType !== 'ALL' && MEAL_TYPES.includes(mealType)) {
+            filter.mealType = mealType;
+        }
+
+        const cleanSearch = String(search || '').trim();
+        if (cleanSearch) {
+            const escaped = cleanSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const regex = new RegExp(escaped, 'i');
+            filter.$or = [
+                { mobileNo: regex },
+                { participantName: regex },
+                { organization: regex },
+                { code: regex }
+            ];
+        }
+
+        const coupons = await EventMealCoupon.find(filter)
+            .sort({ mealDate: -1, createdAt: -1 })
+            .limit(2000)
+            .lean();
+
+        const codes = coupons.map(c => c.code).filter(Boolean);
+        const paymentByCode = new Map();
+        if (codes.length > 0) {
+            const paidDocs = await MealsPayment.find({
+                status: 'PAID',
+                issuedCouponCodes: { $in: codes }
+            })
+                .select('orderId paymentId issuedCouponCodes printed paidAt')
+                .lean();
+            for (const pd of paidDocs) {
+                for (const c of (pd.issuedCouponCodes || [])) {
+                    paymentByCode.set(c, pd);
+                }
+            }
+        }
+
+        const summary = {
+            totalRecords: 0,
+            totalAmount: 0,
+            breakfastCount: 0,
+            breakfastAmount: 0,
+            lunchCount: 0,
+            lunchAmount: 0,
+            dinnerCount: 0,
+            dinnerAmount: 0,
+            issuedCount: 0,
+            redeemedCount: 0
+        };
+
+        const records = coupons.map(c => {
+            const pay = paymentByCode.get(c.code);
+            const amt = Number(c.price || 0);
+            summary.totalRecords++;
+            summary.totalAmount += amt;
+            if (c.status === 'REDEEMED') summary.redeemedCount++;
+            else summary.issuedCount++;
+
+            if (c.mealType === 'Breakfast') {
+                summary.breakfastCount++;
+                summary.breakfastAmount += amt;
+            } else if (c.mealType === 'Lunch') {
+                summary.lunchCount++;
+                summary.lunchAmount += amt;
+            } else if (c.mealType === 'Dinner') {
+                summary.dinnerCount++;
+                summary.dinnerAmount += amt;
+            }
+
+            return {
+                _id: c._id,
+                code: c.code,
+                eventName: c.eventName || '',
+                participantName: c.participantName || '',
+                mobileNo: c.mobileNo || '',
+                organization: c.organization || '',
+                mealDate: c.mealDate,
+                mealType: c.mealType,
+                price: amt,
+                status: c.status,
+                issuedBy: c.issuedBy || '',
+                issuedAt: c.issuedAt || c.createdAt,
+                redeemedAt: c.redeemedAt || null,
+                orderId: pay?.orderId || '',
+                paymentId: pay?.paymentId || '',
+                printed: Boolean(pay?.printed)
+            };
+        });
+
+        return res.status(200).json({
+            success: true,
+            records,
+            summary
+        });
+    } catch (error) {
+        console.error('Error in getMealsReport:', error);
+        return res.status(500).json({ error: 'Failed to load meals report.' });
+    }
+};
